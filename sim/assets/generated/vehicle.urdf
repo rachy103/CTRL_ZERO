@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<robot name="ctrl_zero_child_car">
+  <mujoco>
+    <compiler discardvisual="false" />
+  </mujoco>
+  <material name="body_white">
+    <color rgba="0.92 0.94 0.97 1" />
+  </material>
+  <material name="tire_black">
+    <color rgba="0.035 0.035 0.04 1" />
+  </material>
+  <material name="vehicle_mesh_material_body">
+    <color rgba="1 1 1 1" />
+  </material>
+  <material name="vehicle_mesh_material_glass">
+    <color rgba="0.08 0.12 0.16 0.42" />
+  </material>
+  <material name="vehicle_mesh_material_interior">
+    <color rgba="1 1 1 1" />
+  </material>
+  <material name="vehicle_mesh_material_wheel">
+    <color rgba="1 1 1 1" />
+  </material>
+  <link name="rear_axle_frame">
+    <visual name="chassis_mesh_0">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="vehicle_mesh_prius/body.obj" />
+      </geometry>
+      <material name="vehicle_mesh_material_body" />
+    </visual>
+    <visual name="chassis_mesh_1">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="vehicle_mesh_prius/interior.obj" />
+      </geometry>
+      <material name="vehicle_mesh_material_interior" />
+    </visual>
+    <visual name="chassis_mesh_2">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="vehicle_mesh_prius/glass.obj" />
+      </geometry>
+      <material name="vehicle_mesh_material_glass" />
+    </visual>
+    <visual name="front_left_wheel_visual_mesh_0">
+      <origin xyz="0.602986658 0.235 0.095624753" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="vehicle_mesh_prius/wheel.obj" />
+      </geometry>
+      <material name="vehicle_mesh_material_wheel" />
+    </visual>
+    <visual name="front_right_wheel_visual_mesh_0">
+      <origin xyz="0.602986658 -0.235 0.095624753" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="vehicle_mesh_prius/wheel.obj" />
+      </geometry>
+      <material name="vehicle_mesh_material_wheel" />
+    </visual>
+    <visual name="rear_left_wheel_visual_mesh_0">
+      <origin xyz="0 0.235 0.095624753" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="vehicle_mesh_prius/wheel.obj" />
+      </geometry>
+      <material name="vehicle_mesh_material_wheel" />
+    </visual>
+    <visual name="rear_right_wheel_visual_mesh_0">
+      <origin xyz="0 -0.235 0.095624753" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="vehicle_mesh_prius/wheel.obj" />
+      </geometry>
+      <material name="vehicle_mesh_material_wheel" />
+    </visual>
+  </link>
+</robot>

@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "status": "prius_piecewise_reshape",
+  "source": "prius_hybrid/prius_hybrid/meshes/hybrid_body.obj",
+  "coordinate_frame": {
+    "origin": "rear_axle_center",
+    "x": "forward",
+    "y": "left",
+    "z": "up",
+    "unit": "meter"
+  },
+  "target_geometry_m": {
+    "body_length": 0.99,
+    "body_width": 0.55,
+    "body_height": 0.41,
+    "rear_axle_from_rear": 0.18919845455343726,
+    "front_axle_from_rear": 0.7921851126802032,
+    "wheelbase": 0.602986658126766,
+    "front_track": 0.47,
+    "rear_track": 0.47,
+    "wheel_radius": 0.09562475303556417,
+    "wheel_width": 0.08
+  },
+  "source_landmarks": {
+    "rear_end": -2.34916901,
+    "rear_axle": -1.45,
+    "front_axle": 1.41,
+    "front_end": 2.26912003,
+    "wheel_center_z": 0.3
+  },
+  "reshape": {
+    "longitudinal": "piecewise linear through rear end, rear axle, front axle, front end",
+    "body_lateral_scale": 0.2733133722473269,
+    "body_vertical_scale": 0.267078170288885,
+    "wheel_radius_scale": 0.31384062570830257,
+    "wheel_width_scale": 0.2968724377357376
+  },
+  "materials": {
+    "body": {
+      "rgba": [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "texture": "prius_hybrid/prius_hybrid/materials/textures/Hybrid.png"
+    },
+    "interior": {
+      "rgba": [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "texture": "prius_hybrid/prius_hybrid/materials/textures/Hybrid_Interior.png"
+    },
+    "glass": {
+      "rgba": [
+        0.08,
+        0.12,
+        0.16,
+        0.42
+      ]
+    },
+    "wheel": {
+      "rgba": [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "texture": "prius_hybrid/prius_hybrid/materials/textures/Wheels3.png"
+    }
+  },
+  "body_meshes": [
+    {
+      "file": "assets/generated/vehicle_mesh_prius/body.obj",
+      "material": "body",
+      "triangle_count": 500
+    },
+    {
+      "file": "assets/generated/vehicle_mesh_prius/interior.obj",
+      "material": "interior",
+      "triangle_count": 1106
+    },
+    {
+      "file": "assets/generated/vehicle_mesh_prius/glass.obj",
+      "material": "glass",
+      "triangle_count": 70
+    }
+  ],
+  "wheel_meshes": {
+    "front_left_wheel": [
+      {
+        "file": "assets/generated/vehicle_mesh_prius/wheel.obj",
+        "material": "wheel",
+        "triangle_count": 76
+      }
+    ],
+    "front_right_wheel": [
+      {
+        "file": "assets/generated/vehicle_mesh_prius/wheel.obj",
+        "material": "wheel",
+        "triangle_count": 76
+      }
+    ],
+    "rear_left_wheel": [
+      {
+        "file": "assets/generated/vehicle_mesh_prius/wheel.obj",
+        "material": "wheel",
+        "triangle_count": 76
+      }
+    ],
+    "rear_right_wheel": [
+      {
+        "file": "assets/generated/vehicle_mesh_prius/wheel.obj",
+        "material": "wheel",
+        "triangle_count": 76
+      }
+    ]
+  },
+  "triangle_count": 1980
+}
