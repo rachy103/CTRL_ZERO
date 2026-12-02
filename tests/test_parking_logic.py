@@ -20,6 +20,18 @@ def _cfg(**kw) -> ParkingLogicConfig:
     return ParkingLogicConfig(**base)
 
 
+def test_drive_only_never_parks_and_stops_after_limit() -> None:
+    m = ParkingLogicMission(_cfg(search_only=True, search_only_max_s=2.0))
+    t = 0.0
+    while t < 1.9:
+        cmd = m.step(_scan(1200.0), t)                  # a car right beside us: ignored
+        assert m.state == ParkingLogicState.SEARCH and cmd.speed == 150
+        t += 0.1
+    cmd = m.step(_scan(1200.0), 2.05)
+    assert m.state == ParkingLogicState.SEARCH and cmd.speed == 0
+    assert cmd.reason == "parking_logic_drive_only_end"
+
+
 def test_detect_then_forward_at_its_own_speed_then_reverse(capsys) -> None:
     m = ParkingLogicMission(_cfg())
     t = 0.0

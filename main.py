@@ -15,6 +15,8 @@ from ctrl_zero.camera import CameraConfig, CameraReader
 from ctrl_zero.common import clamp
 from ctrl_zero.control import DriveCommand, DriveConfig, DriveController
 from ctrl_zero.lidar import LidarConfig, LidarReader, ObstacleDecision, analyze_obstacles
+from ctrl_zero.lidar_recorder import LidarRunRecorder, RecorderConfig, RecordingLidarReader
+from ctrl_zero.lidar_shapes import ShapeConfig, TopDownView
 from ctrl_zero.logger import DriveLogger, LogConfig
 from ctrl_zero.obstacles import ContestObstacleMission, ContestObstacleMissionConfig, lock_lane_detection
 from ctrl_zero.parking_logic import ParkingLogicConfig, ParkingLogicMission
@@ -67,14 +69,14 @@ LANE_BACKEND = "yolo"
 #     - LiDAR~뒷차축(0.149) + LiDAR 감지 각도(5도) 보정(~0.1)  ≈ 3.02 (시뮬레이션 최적 3.10)
 #   주차 후 차가 칸 중심보다 입구 쪽(첫 차 쪽)에 있으면 늘리고, 반대쪽이면 줄인다(1:1).
 #   시간 = 이 거리 / PARKING_LOGIC_FORWARD_AFTER_DETECT_SPEED 의 추정 속도.
-PARKING_LOGIC_STOP_AFTER_DETECT_M = 2.4   # 2026-11-27 실차: 왼쪽 대각선으로 삐딱 -> 2.3에서 +0.1
+PARKING_LOGIC_STOP_AFTER_DETECT_M = 2.3   # 2026-11-27 실차: 왼쪽 대각선으로 삐딱 -> 2.3에서 +0.1
 # [조향각] 곡선 후진 조향(+100 = 오른쪽 최대 = 바퀴 18.1도). 줄이면 회전반경이 커져
 #   칸 안으로 더 깊이/더 뒤로 들어가므로 아래 두 거리도 같이 다시 맞춰야 한다.
 PARKING_LOGIC_ARC_STEER = 100
 # [곡선 후진 거리] 우 풀락 후진 거리(m). 90도 회전 = R x pi/2 = 2.90.
 #   주차 후 차가 칸과 비스듬하면: 꼬리가 진행방향 쪽으로 돌았으면(덜 돔) 늘리고,
 #   반대로 더 돌았으면 줄인다.
-PARKING_LOGIC_ARC_BACK_M = 2.80   # 2026-11-27 실차: 왼쪽 대각선으로 삐딱 -> 2.90에서 -0.1 (약 3도 덜 돎)
+PARKING_LOGIC_ARC_BACK_M = 2.6   # 2026-11-27 실차: 왼쪽 대각선으로 삐딱 -> 2.90에서 -0.1 (약 3도 덜 돎)
 # [직선 후진 거리] 곡선 후진 뒤 조향 0으로 똑바로 후진하는 거리(m).
 #   PARKING_LOGIC_STRAIGHT_BACK_FROM_LIDAR=True면 첫 차를 지날 때 LiDAR로 잰 측면 거리로
 #   자동 계산하고(시작 위치 좌/우 열 차이 흡수: 0.05~0.34 m), 측정 실패 시 이 값을 쓴다.
@@ -209,8 +211,24 @@ PARKING_LIDAR_MIN_VALID_MM = 350.0
 PARKING_SPEED_MPS_AT_255 = 0.778
 PARKING_PWM_DEADBAND = 8
 
+## LiDAR 주행 기록 (--lidar-record, --drive-only) -----------------------------
+# 출발해서 끝까지 가면서 LiDAR 원시 측정값·스캔·직선(도형)·차량 앞면 후보를
+# Log/lidar_<시각>/ 에 남긴다. 다시 분석: python scripts/lidar_replay.py Log/lidar_<시각>
+# 차량 앞면(통로 쪽 면) 후보를 찾는 범위: 오른쪽 정측면 앞 5도 ~ 뒤로 75도
+# (뒷범퍼 LiDAR, raw0=0 기준 raw 85~165도). 정지점에서 이웃 차들은 뒤로 29~68도에 있다.
+PARKING_RECORD_FACE_SECTOR_ROS_DEG = (195.0, 275.0)
+PARKING_RECORD_FACE_LEN_M = (0.42, 0.75)   # 차 폭 0.55 m 기준, 앞면으로 인정할 선 길이
+PARKING_RECORD_FACE_MAX_TILT_DEG = 20.0    # 진행 방향과 이 각도 이내로 평행해야 앞면
+PARKING_RECORD_PNG_EVERY = 1               # 스캔 N개마다 탑다운 PNG 저장 (0 = 저장 안 함)
+# --drive-only: 주차하지 않고 탐색 직진(같은 속도·같은 카메라 가이드)만 하다가
+# 이 시간(초)이 지나면 멈춘다. 그 전에 멈추려면 스페이스, 끝내고 저장하려면 q.
+PARKING_DRIVE_ONLY_MAX_S = 30.0
+
 # 첫 번째 주차 차량을 확인하는 오른쪽 측면 각도 범위.
 PARKING_SEARCH_SECTOR_ROS_DEG = (270.0, 275.0)
+# 수직주차(parking_logic) 첫 차 감지 범위: 오른쪽 정측면(90도) ~ 뒤로 30도(120도).
+# ROS 240~270 = 뒷범퍼 LiDAR(raw0=0) 기준 raw 90~120. (parking_sim 은 위 값을 그대로 씀)
+PARKING_LOGIC_SEARCH_SECTOR_ROS_DEG = (240.0, 270.0)
 # 후진 중 왼쪽 주차 차량과의 거리를 확인하는 각도 범위 (min<max 폭이 있어야 함!).
 PARKING_LEFT_SECTOR_ROS_DEG = (70.0, 90.0)
 # 후진 중 오른쪽 주차 차량과의 거리를 확인하는 각도 범위 (min<max 폭이 있어야 함!).
@@ -522,13 +540,16 @@ def parking_sim_mount_timing() -> dict:
     }
 
 
-def build_parking_logic_mission() -> ParkingLogicMission:
+def build_parking_logic_mission(drive_only_s: float | None = None) -> ParkingLogicMission:
+    """``drive_only_s`` set (--drive-only): stay in SEARCH, never park, stop after it."""
     plan = parking_logic_plan()
     return ParkingLogicMission(
         ParkingLogicConfig(
+            search_only=drive_only_s is not None,
+            search_only_max_s=drive_only_s or 0.0,
             raw_angle_for_ros_zero_deg=PARKING_LIDAR_RAW_ANGLE_FOR_ROS_ZERO_DEG,
             min_valid_mm=PARKING_LIDAR_MIN_VALID_MM,
-            search_sector_ros_deg=PARKING_SEARCH_SECTOR_ROS_DEG,
+            search_sector_ros_deg=PARKING_LOGIC_SEARCH_SECTOR_ROS_DEG,
             search_detect_mm=PARKING_SEARCH_DETECT_MM,
             detect_hold_s=PARKING_SIM_DETECT_HOLD_SECONDS,
             search_ignore_s=PARKING_LOGIC_SEARCH_IGNORE_S,
@@ -944,6 +965,52 @@ PRINT_EVERY_N_FRAMES = 15
 # t/T, plus the Korean IME keys on the same physical key (ㅅ/ㅆ), so start works
 # even when the keyboard is left in Korean input mode.
 START_KEYS = (ord("t"), ord("T"), ord("ㅅ"), ord("ㅆ"))
+# q/Q and the Korean IME keys on the same physical key (ㅂ/ㅃ) all quit.
+QUIT_KEYS = (ord("q"), ord("Q"), ord("ㅂ"), ord("ㅃ"))
+
+
+class GlobalQuitKey:
+    """Physical Q key anywhere (any focused window, Korean or English input) -> quit.
+
+    The console key read only works while main.py's own console window has the
+    focus, and cv2.waitKey only while an OpenCV window has it; with the Korean
+    IME on, 'q' also arrives as 'ㅂ'.  This pynput listener checks the virtual
+    key code (0x51 = Q), which does not depend on focus or input language.
+    """
+
+    VK_Q = 0x51
+
+    def __init__(self) -> None:
+        self._pressed = threading.Event()
+        self._listener = None
+
+    def start(self) -> bool:
+        try:
+            from pynput import keyboard
+        except Exception as exc:  # pragma: no cover - optional dependency
+            print(f"Global q key unavailable ({exc}); use q in the console or video window.")
+            return False
+
+        def on_press(key) -> None:
+            vk = getattr(key, "vk", None)
+            ch = getattr(key, "char", None)
+            if vk == self.VK_Q or (ch and ord(ch[0]) in QUIT_KEYS):
+                self._pressed.set()
+
+        self._listener = keyboard.Listener(on_press=on_press)
+        self._listener.daemon = True
+        self._listener.start()
+        return True
+
+    def requested(self) -> bool:
+        return self._pressed.is_set()
+
+    def stop(self) -> None:
+        if self._listener is not None:
+            self._listener.stop()
+
+
+_QUIT_KEY: GlobalQuitKey | None = None
 
 
 def parse_ratio_point(value: str) -> tuple[float, float]:
@@ -1049,6 +1116,9 @@ class ManualInput:
 
 
 def read_console_key() -> int:
+    # Physical Q pressed in any window (GlobalQuitKey) -> every loop's "q" branch.
+    if _QUIT_KEY is not None and _QUIT_KEY.requested():
+        return ord("q")
     try:
         import msvcrt
     except ImportError:
@@ -1060,6 +1130,8 @@ def read_console_key() -> int:
     if key in ("\x00", "\xe0"):
         msvcrt.getwch()
         return -1
+    if ord(key) in QUIT_KEYS:
+        return ord("q")
     return ord(key)
 
 
@@ -1171,6 +1243,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-guide", action="store_true",
                         help="parking_logic: disable the SEARCH camera heading guide and drive "
                              "straight on PARKING_LOGIC_SEARCH_STEER only (front camera not opened)")
+    parser.add_argument("--lidar-record", action="store_true",
+                        help="parking_logic: record raw LiDAR, scans, line segments, car faces and "
+                             "top-down images to Log/lidar_<time>/")
+    parser.add_argument("--drive-only", action="store_true",
+                        help="parking_logic: never park - drive the SEARCH straight (same speed and "
+                             "guide) and stop after --drive-only-s; turns on --lidar-record")
+    parser.add_argument("--drive-only-s", type=float, default=PARKING_DRIVE_ONLY_MAX_S,
+                        help="--drive-only: stop after this many seconds of driving (0 = never)")
     parser.add_argument("--log", action="store_true")
     parser.add_argument("--no-log", action="store_true")
     return parser
@@ -1244,7 +1324,11 @@ def build_lane_detector(args):
 
 
 def main() -> None:
+    global _QUIT_KEY
     args = build_parser().parse_args()
+    _QUIT_KEY = GlobalQuitKey()
+    if _QUIT_KEY.start():
+        print("q (어느 창에서든, 한글 상태여도) = 종료", flush=True)
     args.device = resolve_device(args.device)
     args.half = bool(YOLO_GPU_HALF and is_gpu(args.device))
     print(
@@ -1293,7 +1377,7 @@ def main() -> None:
             height=args.camera_height,
             fps=args.camera_fps,
         )
-    ) if parking_logic else None
+    ) if (parking_logic and not args.drive_only) else None   # --drive-only never uses it
     motor = ArduinoMotorController(
         ArduinoConfig(port=arduino_port, baudrate=ARDUINO_BAUDRATE, drive_max_pwm=DRIVE_MAX_PWM),
         dry_run=not motor_enabled,
@@ -1330,7 +1414,36 @@ def main() -> None:
         slow_distance_mm=LIDAR_SLOW_DISTANCE_MM,
         min_speed_scale=LIDAR_MIN_SPEED_SCALE,
     )
-    lidar = LidarReader(lidar_config) if USE_LIDAR else None
+    # --lidar-record / --drive-only (parking_logic): record what the LiDAR sees.
+    lidar_record = parking_logic and (args.lidar_record or args.drive_only)
+    if (args.lidar_record or args.drive_only) and not parking_logic:
+        print("--lidar-record / --drive-only are --mode parking_logic options; ignored.")
+    if lidar_record and not USE_LIDAR:
+        print("WARNING: --lidar-record needs USE_LIDAR = True; nothing will be recorded.")
+        lidar_record = False
+    lidar = ((RecordingLidarReader if lidar_record else LidarReader)(lidar_config)
+             if USE_LIDAR else None)
+    lidar_recorder = LidarRunRecorder(RecorderConfig(
+        root_dir=LOG_DIR,
+        shape=ShapeConfig(
+            raw_angle_for_ros_zero_deg=PARKING_LIDAR_RAW_ANGLE_FOR_ROS_ZERO_DEG,
+            min_valid_mm=PARKING_LIDAR_MIN_VALID_MM,
+            face_sector_ros_deg=PARKING_RECORD_FACE_SECTOR_ROS_DEG,
+            face_min_len_m=PARKING_RECORD_FACE_LEN_M[0],
+            face_max_len_m=PARKING_RECORD_FACE_LEN_M[1],
+            face_max_tilt_deg=PARKING_RECORD_FACE_MAX_TILT_DEG,
+            wedge_sector_ros_deg=PARKING_LOGIC_SEARCH_SECTOR_ROS_DEG,
+            wedge_detect_mm=PARKING_SEARCH_DETECT_MM,
+        ),
+        view=TopDownView(lidar_behind_front_m=PARKING_LIDAR_BEHIND_FRONT_M),
+        png_every=PARKING_RECORD_PNG_EVERY,
+        pwm_to_mps=parking_pwm_to_mps,
+        meta=dict(mode=args.mode, drive_only=bool(args.drive_only), drive_only_s=args.drive_only_s,
+                  search_speed=PARKING_LOGIC_FORWARD_SPEED, search_steer_trim=PARKING_LOGIC_SEARCH_STEER,
+                  guide=(PARKING_GUIDE_METHOD if parking_logic_guide else "off"),
+                  speed_mps_at_255=PARKING_SPEED_MPS_AT_255, pwm_deadband=PARKING_PWM_DEADBAND,
+                  lidar_port=LIDAR_PORT, lidar_behind_front_m=PARKING_LIDAR_BEHIND_FRONT_M),
+    )) if lidar_record else None
     last_obstacle = ObstacleDecision.clear() if USE_LIDAR else None
     last_lidar_scan = None
     obstacle_mission = ContestObstacleMission(
@@ -1359,7 +1472,9 @@ def main() -> None:
         )
     )
     parking_sim_mission = build_timed_parking_mission()
-    parking_logic_mission = build_parking_logic_mission()
+    parking_logic_mission = build_parking_logic_mission(
+        args.drive_only_s if (parking_logic and args.drive_only) else None
+    )
     # Closed-loop LINE_FOLLOW pipeline frames so far; drives the staged stop
     # arming (counted per processed frame, immune to model-loading stalls).
     line_follow_ctrl_frames = 0
@@ -1393,9 +1508,18 @@ def main() -> None:
         if camera is not None:
             camera.open()
         if rear_camera is not None:
-            rear_camera.open()
+            try:
+                rear_camera.open()
+            except RuntimeError as exc:
+                # The current parking_logic sequence only shows the rear camera
+                # (LINE_FOLLOW is never active), so a rear camera that is missing
+                # or not enumerated yet must not stop the whole run.
+                print(f"WARNING: rear camera unavailable, continuing without it: {exc}", flush=True)
+                rear_camera = None
         if lidar is not None:
             lidar.open()
+        if lidar_recorder is not None:
+            lidar_recorder.open()
         logger.open()
 
         print("Keys: q quit, t start/resume, space stop + manual, +/- max speed, l toggle log.")
@@ -1587,6 +1711,12 @@ def main() -> None:
                      else "ON (front camera vanishing point)") if parking_logic_guide else "OFF")
                 + f", search steer trim {PARKING_LOGIC_SEARCH_STEER:+d}"
             )
+            if args.drive_only:
+                limit = (f"{args.drive_only_s:.0f}s 후 자동 정지" if args.drive_only_s > 0
+                         else "자동 정지 없음")
+                print(f"--drive-only: 주차하지 않고 탐색 직진만 합니다 ({limit}). "
+                      "스페이스 = 정지, q = 종료+기록 저장.", flush=True)
+            drive_only_end_logged = False
             phase_logger = ParkingPhaseLogger("parking_logic")
             straight_plan_logged = False
             while True:
@@ -1792,6 +1922,20 @@ def main() -> None:
                           f"t={parking_logic_mission._elapsed:.2f}s "
                           f"steer={command.steer:+d} speed={command.speed:+d}", flush=True)
                 motor.send(command.steer, command.speed if motor_enabled else 0)
+                if lidar_recorder is not None:
+                    lidar_recorder.log_frame(
+                        frame_count, drive_started,
+                        parking_logic_mission.state.name if drive_started else "WAITING",
+                        command.steer, command.speed if motor_enabled else 0, command.reason,
+                    )
+                    top = lidar_recorder.poll(lidar)
+                    if display_enabled and top is not None:
+                        cv2.imshow("lidar top-down", top)
+                if (args.drive_only and not drive_only_end_logged
+                        and command.reason.startswith("parking_logic_drive_only_end")):
+                    drive_only_end_logged = True
+                    print(f"[drive-only] {args.drive_only_s:.0f}s 주행 끝 -> 정지. "
+                          "q 로 종료하면 LiDAR 기록이 저장됩니다.", flush=True)
                 if drive_started:
                     phase_logger.update(parking_logic_mission.state, command, frame_count)
                     if parking_logic_mission.exit_done and EXIT_RESUME_AUTO:
@@ -1825,7 +1969,7 @@ def main() -> None:
                         # 디버그: LiDAR 점 개수 + 첫 차량 감지 구간(오른쪽) 최소거리.
                         # right_mm 가 PARKING_SEARCH_DETECT_MM 이하로 내려가야 차량 감지 -> 정지 -> 후진.
                         f"lidar_pts={0 if last_lidar_scan is None else len(last_lidar_scan)} "
-                        f"right_mm={parking_logic_mission._sector_min_mm(last_lidar_scan, PARKING_SEARCH_SECTOR_ROS_DEG):.0f}",
+                        f"right_mm={parking_logic_mission._sector_min_mm(last_lidar_scan, PARKING_LOGIC_SEARCH_SECTOR_ROS_DEG):.0f}",
                         flush=True,
                     )
 
@@ -2118,6 +2262,10 @@ def main() -> None:
             rear_camera.release()
         if lidar is not None:
             lidar.close()
+        if lidar_recorder is not None:
+            # after lidar.close(): drains what the reader thread queued last,
+            # then writes scans.npz, overview.png and summary.txt
+            lidar_recorder.close(lidar)
         logger.close()
         cv2.destroyAllWindows()
 

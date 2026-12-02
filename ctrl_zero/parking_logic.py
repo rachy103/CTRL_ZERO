@@ -76,6 +76,11 @@ class ParkingLogicConfig:
     # Returns nearer than this are dropped before every sector check (sensor
     # adapter / own-body hits when the LiDAR sits on the rear bumper).
     min_valid_mm: float = 0.0
+    # --drive-only: stay in SEARCH (same speed + camera guide) and never park,
+    # e.g. to record what the LiDAR sees along the bays.  After
+    # ``search_only_max_s`` (0 = never) the car stops and stays stopped.
+    search_only: bool = False
+    search_only_max_s: float = 0.0
 
     # Steering (+right / -left).
     straight_steer: int = 0
@@ -228,6 +233,10 @@ class ParkingLogicMission:
     # --- states ------------------------------------------------------------
     def _search(self, scan, now_s: float, elapsed: float) -> DriveCommand:
         cfg = self.config
+        if cfg.search_only:
+            if cfg.search_only_max_s > 0.0 and elapsed >= cfg.search_only_max_s:
+                return DriveCommand(cfg.search_steer, 0, "parking_logic_drive_only_end")
+            return DriveCommand(cfg.search_steer, cfg.search_speed, "parking_logic_drive_only")
         if elapsed < cfg.search_ignore_s:
             return DriveCommand(cfg.search_steer, cfg.search_speed,
                                 "parking_logic_search_ignore")
