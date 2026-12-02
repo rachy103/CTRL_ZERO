@@ -84,6 +84,9 @@ class ParkingLogicConfig:
 
     # Steering (+right / -left).
     straight_steer: int = 0
+    # Steering for the FORWARD exit straights (EXIT_APPROACH / EXIT_STRAIGHT / EXIT_DONE).
+    # Forward driving needs the same trim as the search straight; reverse keeps straight_steer.
+    exit_straight_steer: int = 0
     # Steering for the initial forward straight (SEARCH + FORWARD_AFTER_DETECT).
     search_steer: int = 0
     arc_steer: int = 100               # ARC_BACK steer (+100 = full right)
@@ -165,6 +168,21 @@ class ParkingLogicMission:
 
     def stop_line_follow(self, now_s: float | None = None) -> bool:
         return False
+
+    @property
+    def in_exit_straight(self) -> bool:
+        return self.state == ParkingLogicState.EXIT_STRAIGHT
+
+    def stop_exit_straight(self, now_s: float | None = None) -> bool:
+        """End EXIT_STRAIGHT from outside (front-camera stop line seen).
+
+        ``exit_straight_s`` stays as the timeout when nothing ends it earlier.
+        """
+        if self.state != ParkingLogicState.EXIT_STRAIGHT:
+            return False
+        now = time.monotonic() if now_s is None else float(now_s)
+        self._enter(ParkingLogicState.EXIT_DONE, now)
+        return True
 
     # --- frame step ---------------------------------------------------------
     def step(
@@ -296,7 +314,7 @@ class ParkingLogicMission:
         if elapsed >= cfg.park_hold_s:
             if cfg.exit_approach_s > 0.0:
                 self._enter(ParkingLogicState.EXIT_APPROACH, now_s)
-                return DriveCommand(cfg.straight_steer, cfg.exit_speed,
+                return DriveCommand(cfg.exit_straight_steer, cfg.exit_speed,
                                     "parking_logic_exit_approach")
             self._enter(ParkingLogicState.EXIT_RIGHT, now_s)
             return DriveCommand(cfg.exit_right_steer, cfg.exit_speed,
@@ -310,7 +328,7 @@ class ParkingLogicMission:
             self._enter(ParkingLogicState.EXIT_RIGHT, now_s)
             return DriveCommand(cfg.exit_right_steer, cfg.exit_speed,
                                 "parking_logic_exit_right")
-        return DriveCommand(cfg.straight_steer, cfg.exit_speed, "parking_logic_exit_approach")
+        return DriveCommand(cfg.exit_straight_steer, cfg.exit_speed, "parking_logic_exit_approach")
 
     def _exit_right(self, scan, now_s: float, elapsed: float) -> DriveCommand:
         # Right steer, forward: leave the bay and turn the body toward the exit.
@@ -318,10 +336,10 @@ class ParkingLogicMission:
         if elapsed >= cfg.exit_right_s:
             if cfg.exit_straight_s <= 0.0:
                 self._enter(ParkingLogicState.EXIT_DONE, now_s)
-                return DriveCommand(cfg.straight_steer, cfg.exit_speed,
+                return DriveCommand(cfg.exit_straight_steer, cfg.exit_speed,
                                     "parking_logic_exit_done")
             self._enter(ParkingLogicState.EXIT_STRAIGHT, now_s)
-            return DriveCommand(cfg.straight_steer, cfg.exit_speed,
+            return DriveCommand(cfg.exit_straight_steer, cfg.exit_speed,
                                 "parking_logic_exit_straight")
         return DriveCommand(cfg.exit_right_steer, cfg.exit_speed, "parking_logic_exit_right")
 
@@ -329,11 +347,11 @@ class ParkingLogicMission:
         cfg = self.config
         if elapsed >= cfg.exit_straight_s:
             self._enter(ParkingLogicState.EXIT_DONE, now_s)
-            return DriveCommand(cfg.straight_steer, cfg.exit_speed, "parking_logic_exit_done")
-        return DriveCommand(cfg.straight_steer, cfg.exit_speed, "parking_logic_exit_straight")
+            return DriveCommand(cfg.exit_straight_steer, cfg.exit_speed, "parking_logic_exit_done")
+        return DriveCommand(cfg.exit_straight_steer, cfg.exit_speed, "parking_logic_exit_straight")
 
     def _exit_done(self, scan, now_s: float, elapsed: float) -> DriveCommand:
         # The main loop switches to normal driving as soon as it sees exit_done.
         # Should it keep stepping (hand-off unavailable), keep rolling straight.
         cfg = self.config
-        return DriveCommand(cfg.straight_steer, cfg.exit_speed, "parking_logic_exit_done")
+        return DriveCommand(cfg.exit_straight_steer, cfg.exit_speed, "parking_logic_exit_done")

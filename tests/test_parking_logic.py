@@ -101,3 +101,21 @@ def test_zero_exit_approach_and_straight_are_skipped() -> None:
     i = seen.index(ParkingLogicState.PARK_HOLD)
     assert seen[i:] == [ParkingLogicState.PARK_HOLD, ParkingLogicState.EXIT_RIGHT,
                         ParkingLogicState.EXIT_DONE]
+
+
+def test_exit_straight_can_be_stopped_from_outside() -> None:
+    m = ParkingLogicMission(_cfg(exit_straight_s=30.0))     # long cap: the camera ends it
+    assert m.stop_exit_straight(0.0) is False               # not in EXIT_STRAIGHT yet
+    t = 0.0
+    m.step(_scan(4000.0), t)
+    t += 0.1
+    m.step(_scan(1200.0), t)
+    while m.state != ParkingLogicState.EXIT_STRAIGHT and t < 30:
+        t += 0.05
+        m.step(_scan(1200.0), t)
+    assert m.in_exit_straight
+    t += 0.5
+    cmd = m.step(_scan(1200.0), t)
+    assert m.in_exit_straight and cmd.speed > 0             # still driving, cap not reached
+    assert m.stop_exit_straight(t) is True
+    assert m.state == ParkingLogicState.EXIT_DONE and m.exit_done

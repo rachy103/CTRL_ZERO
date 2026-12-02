@@ -20,9 +20,11 @@ from ctrl_zero.lidar_shapes import ShapeConfig, TopDownView
 from ctrl_zero.logger import DriveLogger, LogConfig
 from ctrl_zero.obstacles import ContestObstacleMission, ContestObstacleMissionConfig, lock_lane_detection
 from ctrl_zero.parking_logic import ParkingLogicConfig, ParkingLogicMission
+from ctrl_zero.parking_parallel import ParallelParkingConfig, ParallelParkingMission
 from ctrl_zero.parking_timed import TimedParkingConfig, TimedParkingMission
 from ctrl_zero.vision.parking_line import (
     ParkingLineConfig,
+    _scan_far_y,
     prepare_infinite_lane_frame,
     prepare_parking_line_frame,
     vanishing_point,
@@ -118,12 +120,163 @@ PARKING_MAX_STEER_DEG = 18.08
 PARKING_LOGIC_EXIT_APPROACH_M = 0.2
 PARK_HOLD_SEC = 5.0          # 주차 완료 후 정지 시간(초): 속도 0, 조향 0 (sleep 없이 경과 시간 체크)
 EXIT_RIGHT_STEER = 100       # 출차 1단계 조향(+100 = 우 최대)
-EXIT_RIGHT_DIST = 2.90       # 출차 1단계 전진 거리(m). 차가 덜 돌면 늘리고 더 돌면 줄임
+# 출차 1단계(우회전 전진) 거리 = 후진 곡선 거리. PARKING_LOGIC_ARC_BACK_M 하나만 튜닝하면 된다.
+EXIT_RIGHT_DIST = PARKING_LOGIC_ARC_BACK_M   # 출차 1단계 전진 거리(m)
+# 출차 직진(주차칸에서 빠져나오는 직진 + 우회전 뒤 직진) 조향. 전진 직진이므로 탐색 직진과
+# 같은 보정값(PARKING_LOGIC_SEARCH_STEER, 파일 아래쪽 정의)을 쓴다. 후진 직진은 0 그대로.
+# -16 = 2026-12-02 주행에서 후방 가이드로 5.9초 똑바로 갔을 때 실제로 나간 조향의 평균(-15.8).
+PARKING_LOGIC_EXIT_STRAIGHT_STEER = -16
 EXIT_STRAIGHT_DIST = 1.5     # 출차 2단계 조향 0 직진 거리(m). 0이면 건너뛰고 바로 EXIT_DONE
 EXIT_SPEED = 150             # 출차 전진 PWM
-# 출차가 끝나면 일반 주행(--mode auto 차선 주행)으로 넘어간다. False면 그 자리에서
-# 계속 직진 명령을 낸다(예전 DONE 동작). 전방 카메라가 없으면(--no-guide) 넘어갈 수 없어 정지.
-EXIT_RESUME_AUTO = True
+# --- 출차 직진: 후방카메라로 조향, 전방카메라로 정지 ---------------------------------
+# True: 우회전 뒤 직진 구간에서
+#   조향 = 후방카메라 두 선 가이드(+ PARKING_LOGIC_EXIT_STRAIGHT_STEER),
+#   정지 = 전방카메라에 흰색 가로선이 EXIT_STOP_FAR_Y_RATIO 높이까지 내려왔을 때.
+#   정지하면 전방카메라를 끈다. 가로선을 못 보면 EXIT_STRAIGHT_MAX_DIST 에서 멈춘다.
+# False: 예전처럼 EXIT_STRAIGHT_DIST 만큼 시간으로 직진.
+EXIT_STRAIGHT_CAMERA_STOP = True
+EXIT_STOP_FAR_Y_RATIO = 0.90          # 화면 높이 비율. 0.90 = 아래에서 10% 선 (OUT 쪽 흰 가로선)
+# 이 높이보다 아래(화면 맨 밑)에 걸린 가로선은 무시한다. 정지 기준보다 커야 한다.
+EXIT_STOP_FAR_Y_MAX = 0.99
+# 가로선이 정지 기준 바로 위(기준 - 이 값)까지 내려온 뒤 화면 밑으로 사라지면, 놓친 게 아니라
+# 지나간 것으로 보고 정지한다 (화면 아래쪽에서는 선이 한두 프레임 만에 빠져나간다).
+EXIT_STOP_PASSED_MARGIN = 0.10
+EXIT_STOP_CONFIRM_FRAMES = 2          # 이 프레임 수만큼 연속으로 보여야 정지
+EXIT_STOP_LINE_MIN_LEN_FRAC = 0.4     # 가로선으로 인정할 최소 길이 (화면 폭 비율)
+EXIT_STOP_LINE_MIN_DEV_DEG = 75.0     # 수직에서 이 각도 이상 누워야 가로선 (수평 +-15도 이내)
+EXIT_STRAIGHT_MAX_DIST = 6.0          # 가로선을 못 봤을 때의 안전 정지 거리(m)
+# 후방카메라 두 선 가이드 (선 검출 설정은 전방 LANE_GUIDE_* 를 같이 쓴다)
+REAR_GUIDE_ENABLED = True
+# 두 선 사이 목표 위치: 0 = 영상 왼쪽 선, 0.5 = 정중앙, 1 = 영상 오른쪽 선.
+# 후방 영상의 오른쪽 = 차의 왼쪽(평행주차칸 쪽)이므로, 0.5 보다 키우면 평행주차칸 쪽으로 붙는다.
+REAR_GUIDE_TARGET_RATIO = 0.5
+# 전진하면서 뒤를 보므로 영상 좌우가 차 좌우와 반대 -> 옆 위치 오차의 조향 부호가 전방과 반대.
+# 실차에서 반대로 꺾이면 해당 부호를 뒤집는다 (LAT = 옆 위치, HEAD = 방향).
+REAR_GUIDE_LAT_SIGN = -1.0
+REAR_GUIDE_HEAD_SIGN = 1.0
+REAR_GUIDE_STEER_LIMIT = 40
+# 출차 뒤 후방 영상에서 통로와 나란한 선은 평행주차칸 윗선 하나뿐이고, 영상 오른쪽(= 차 왼쪽)에
+# 보인다. 영상 왼쪽에는 수직주차칸 칸막이 선(진행 방향과 직각)뿐이라 기준으로 쓰면 안 된다
+# (2026-12-02 주행: 왼쪽 선 하나만 잡고 조향 -87 로 왼쪽으로 꺾임).
+#   -> 영상 오른쪽 선이 잡혔을 때만 조향하고, 방향(소실점)만 맞춘다.
+# True 로 바꾸면 두 선이 모두 잡혔을 때 옆 위치(REAR_GUIDE_TARGET_RATIO)도 같이 맞춘다.
+REAR_GUIDE_USE_LATERAL = False
+# 후방 카메라의 지평선 높이(화면 비율). 선 하나로 방향을 계산하므로 이 값이 틀리면 차가
+# 그만큼 비스듬한 방향을 "똑바로"라고 보고 유지한다 (0.1 틀리면 약 7도).
+# 0.23 = 2026-12-02 주행(Log/lidar_20261202_193528)에서 통로 양쪽 선이 모두 잡힌 후방
+# 프레임 21장의 두 선 교점 높이 중앙값(0.230, 대부분 0.23~0.24). 카메라 각도를 바꾸면 다시 잰다.
+REAR_GUIDE_HORIZON_Y_RATIO = 0.23
+REAR_GUIDE_VP_TOL_RATIO = 0.45     # 소실점 허용 폭 (화면 폭 비율)
+# -----------------------------------------------------------------------------
+# 평행주차 — 수직주차 출차가 정지한 자리에서 이어서 실행한다 (ctrl_zero/parking_parallel.py).
+#   그 자리에 차를 직접 세워 놓고 평행주차만 돌리려면:  --mode parking_logic --parallel-only
+# 시퀀스: 정지 -> 직선 후진(왼쪽 차의 앞 모서리가 정해진 위치에 올 때까지)
+#         -> 정지(바퀴 좌측 미리 꺾기) -> 좌 풀락 후진으로 진입 각도까지 회전
+#         -> 그 각도 그대로 직선 후진(칸 진입)
+#         -> 정지(바퀴 우측으로) -> 우 풀락 후진으로 최종 각도까지 펴기
+#         -> 정차 -> 들어온 순서를 거꾸로, 같은 조향·같은 PWM·같은 시간으로 전진 출차 -> 직진
+#
+# 곡선 길이·직선 후진 길이·시작 위치는 아래 두 "각도"와 실측값에서 자동으로 계산된다
+# (parallel_parking_plan). 각도를 바꾸려면 ENTRY / FINAL 각도만 바꾸면 된다.
+#
+# 실측 근거 (2026-12-02 주행 기록):
+#   - 좌/우 풀락 후진(PWM -150)은 2.6 m 에 약 90도 -> 회전반경 1.65 m 로 계산해야 맞는다.
+#     (1.85 m 로 계산한 45도 주행은 실제 약 50도로 서고 뒷바퀴가 안쪽 선을 넘었다.)
+#   - 직선 후진(PWM -80, 조향 -16)은 0.226 m/s, 방향이 +-0.5도로 유지된다.
+#   - LiDAR 에 보이는 차 길이 0.66 m, 두 차 사이 1.85 m.
+# 30도 직진입(2026-12-02 204433 주행): 직선 후진 중 앞차 뒷모서리가 내 차 옆면 2 cm 를 지나갔고,
+#   뒤쪽은 안전 정지가 뒤차 13 cm 앞에서 세웠다 -> 30도 직진입은 이 칸에 안 맞는다.
+# 45도로 들어가 22.5도로 펴기(계산, 실제가 LiDAR 보다 7 cm 씩 좁다고 보고):
+#   앞차 13 cm, 뒤차 15 cm, 바퀴~선 10 cm.
+# -----------------------------------------------------------------------------
+PARALLEL_PARKING_ENABLED = True
+# [진입 각도] 좌 풀락 후진으로 만드는 각도(도). 이 각도로 칸에 비스듬히 들어간다.
+PARALLEL_ENTRY_ANGLE_DEG = 45.0
+# [최종 각도] 직선 후진 뒤 우 풀락 후진으로 펴서 서는 각도(도). 0 = 통로와 나란.
+#   ENTRY 와 같게 두면 펴는 단계를 건너뛴다.
+PARALLEL_FINAL_ANGLE_DEG = 17.5
+# 풀락 후진의 실제 회전반경(m). 주차 후 각도가 목표보다 크면(더 섰으면) 키우고, 작으면 줄인다.
+PARALLEL_TURN_RADIUS_M = 1.65
+# [앞뒤 위치] 두 차 사이 정가운데에서 뒤차 쪽으로 옮겨 넣는 거리(m).
+#   앞차(가까운 차)에 가깝게 지나가면 키우고, 뒤차에 가까우면 줄인다(1:1).
+PARALLEL_ALONG_SHIFT_M = 0.06
+# [깊이] 계산된 깊이에 더하는 값(m). 바퀴가 통로 쪽 선을 밟으면 +, 안쪽 선을 밟으면 -.
+PARALLEL_DEPTH_TRIM_M = 0.0
+# 현장 치수 (LiDAR 기록에서 잰 값)
+PARALLEL_GAP_M = 1.85                 # 앞차 뒤끝 ~ 뒤차 앞끝 (LiDAR 에 보이는 차체 기준)
+PARALLEL_NEAR_CAR_VISIBLE_M = 0.66    # LiDAR 에 보이는 앞차 길이
+PARALLEL_CAR_INSET_M = 0.20           # 주차된 차 옆면 ~ 칸의 통로 쪽 선
+PARALLEL_BAY_DEPTH_M = 0.95           # 칸 깊이
+# [옆 거리 보정] 후진하면서 잰 "내 차 중심선 ~ 왼쪽 차 옆면" 거리가 기준과 다르면
+#   직선 후진 길이(더 멀면 더 길게)와 시작 위치(더 멀면 더 일찍)를 같이 고친다. 식은 각도에서 나온다.
+PARALLEL_ARC_FROM_LATERAL = True
+PARALLEL_LATERAL_NOMINAL_M = 1.24     # 마지막 주행(203309)을 이 방식으로 다시 잰 값
+PARALLEL_STRAIGHT_ADJUST_MAX_M = 0.6
+# 왼쪽 차로 볼 범위: 옆으로 0.6~1.9 m, 앞뒤로 -3.2~+0.6 m (LiDAR 기준).
+PARALLEL_CAR_BAND_Y_M = (0.6, 1.9)
+PARALLEL_CAR_BAND_X_M = (-3.2, 0.6)
+# 이 거리만큼 후진해도 시작 위치가 안 나오면 중단하고 선다 (2번 배치는 1.5 m 더 뒤에 있다).
+PARALLEL_BACK_SEARCH_MAX_M = 4.5
+# 시작 위치에서 더 후진하는 미세 조정(m). 보통 0.
+PARALLEL_AFTER_DETECT_M = 0.0
+PARALLEL_ARC_STEER = -100          # 진입 곡선: 좌 풀락
+PARALLEL_ALIGN_STEER = 100         # 펴는 곡선: 우 풀락
+PARALLEL_ALIGN_PAUSE_S = 0.7       # 펴기 전에 서서 바퀴를 반대로 꺾는 시간(초)
+# 직선 후진 조향 = 전진 직진과 같은 값. 조향 0 으로 후진하면 2 m 에 7.5도 돌아간다(기록 확인).
+PARALLEL_BACK_STEER = PARKING_LOGIC_EXIT_STRAIGHT_STEER
+PARALLEL_BACK_SPEED = -80          # 직선 후진 PWM
+PARALLEL_ARC_SPEED = -150          # 좌 풀락 후진 PWM
+PARALLEL_HOLD_SEC = 5.0            # 주차 후 정차 시간(초)
+# 출차: 들어온 구간들을 거꾸로, 같은 조향·같은 PWM 크기(전진)·실제로 달린 시간만큼 되짚는다.
+# 안전 정지로 중간에 섰으면 거기까지만 되짚는다. 아래 PWM 은 그 뒤 마지막 직진에만 쓴다.
+PARALLEL_EXIT_SPEED = 150
+PARALLEL_EXIT_STRAIGHT_M = 2.2     # 출차 곡선 뒤 직진 거리(m): OUT 선을 앞바퀴가 넘을 때까지
+# [안전 정지] 진입 중 뒤~오른쪽 뒤(ROS 160~240, 뒤차 방향)에 이 거리(mm) 안으로 뭔가 잡히면
+#   그 자리에서 정차한다. LiDAR 는 뒤끝에서 4 cm 안쪽이라 400 이면 차체 기준 10 cm 남짓. 0 = 끔.
+PARALLEL_REAR_STOP_MM = 400.0
+PARALLEL_REAR_SECTOR_ROS_DEG = (160.0, 240.0)
+
+
+def parallel_parking_plan() -> dict:
+    """Entry geometry for PARALLEL_ENTRY_ANGLE_DEG -> PARALLEL_FINAL_ANGLE_DEG.
+
+    Left-lock reverse arc to the entry angle, straight reverse along it, right-lock
+    reverse arc back to the final angle (all radius R).  The wheel rectangle ends
+    centred in the bay depth and PARALLEL_ALONG_SHIFT_M toward the far car from the
+    middle of the gap.  Metres; the trigger is in the LiDAR frame.
+    """
+    t1 = math.radians(min(max(PARALLEL_ENTRY_ANGLE_DEG, 10.0), 90.0))
+    t2 = math.radians(min(max(PARALLEL_FINAL_ANGLE_DEG, 0.0), math.degrees(t1)))
+    r = PARALLEL_TURN_RADIUS_M
+    wb = PARKING_WHEELBASE_M
+    lidar_behind_axle = PARKING_LIDAR_BEHIND_FRONT_M - 0.801     # LiDAR is this far behind the rear axle
+    # rear-axle depth with the wheels centred between the two bay lines at the final angle
+    depth = (PARALLEL_LATERAL_NOMINAL_M - PARALLEL_CAR_INSET_M
+             + (PARALLEL_BAY_DEPTH_M + wb * math.sin(t2)) / 2.0 + PARALLEL_DEPTH_TRIM_M)
+    arcs_depth = r * (1.0 + math.cos(t2) - 2.0 * math.cos(t1))
+    straight_m = max(0.0, (depth - arcs_depth) / math.sin(t1))
+    travel = r * (2.0 * math.sin(t1) - math.sin(t2)) + straight_m * math.cos(t1)
+    # rear axle at the end, measured from the near car's (visible) front corner
+    axle_end = -(PARALLEL_NEAR_CAR_VISIBLE_M + PARALLEL_GAP_M / 2.0 + wb * math.cos(t2) / 2.0
+                 + PARALLEL_ALONG_SHIFT_M)
+    corner_x = -(axle_end + travel) + lidar_behind_axle        # corner in the LiDAR frame at the arc start
+    return {
+        "entry_deg": math.degrees(t1),
+        "final_deg": math.degrees(t2),
+        "arc_m": r * t1,
+        "straight_m": straight_m,
+        "align_m": r * (t1 - t2),
+        "straight_gain": 1.0 / math.sin(t1),                  # per metre of extra lateral
+        "corner_x_m": corner_x,
+        "corner_gain": math.cos(t1) / math.sin(t1),           # start this much earlier per metre of extra lateral
+    }
+
+# 수직주차 모드에서 카메라를 여는 영상 형식. 기본 형식(YUY2)으로는 전방·후방 C920 을
+# 동시에 열 수 없고(두 번째가 실패), MJPG 로 열면 둘 다 30 fps 로 동작한다.
+PARKING_CAMERA_FOURCC = "MJPG"
+# 출차가 끝난 뒤 동작. False(기본) = 그 자리에서 정지.
+# True = 일반 주행(--mode auto 차선 주행, PWM 230~255)으로 넘어간다 -> 출차 직후 급가속하므로 끔.
+EXIT_RESUME_AUTO = False
 
 # Camera
 # 이 PC(dshow) 기준(11/25 확인): 0=전방 C920, 1=노트북 내장, 2=후방 C920, 3=Windows 가상 카메라.
@@ -219,7 +372,12 @@ PARKING_PWM_DEADBAND = 8
 PARKING_RECORD_FACE_SECTOR_ROS_DEG = (195.0, 275.0)
 PARKING_RECORD_FACE_LEN_M = (0.42, 0.75)   # 차 폭 0.55 m 기준, 앞면으로 인정할 선 길이
 PARKING_RECORD_FACE_MAX_TILT_DEG = 20.0    # 진행 방향과 이 각도 이내로 평행해야 앞면
-PARKING_RECORD_PNG_EVERY = 1               # 스캔 N개마다 탑다운 PNG 저장 (0 = 저장 안 함)
+PARKING_RECORD_PNG_EVERY = 1
+# --parallel-test: 수직주차를 평소대로 하고, 출차를 시작하는 순간부터 LiDAR 를 기록한다.
+# 평행주차 구역은 출차 후 차 왼쪽에 있으므로 왼쪽 차량 옆면(길이 0.99 m)을 후보로 표시한다.
+# 범위: 왼쪽 정측면 앞 5도 ~ 뒤로 75도 (ROS 85~165, 뒷범퍼 LiDAR raw0=0 기준 raw 195~275).
+PARKING_PARALLEL_TEST_FACE_SECTOR_ROS_DEG = (85.0, 165.0)
+PARKING_PARALLEL_TEST_FACE_LEN_M = (0.60, 1.20)               # 스캔 N개마다 탑다운 PNG 저장 (0 = 저장 안 함)
 # --drive-only: 주차하지 않고 탐색 직진(같은 속도·같은 카메라 가이드)만 하다가
 # 이 시간(초)이 지나면 멈춘다. 그 전에 멈추려면 스페이스, 끝내고 저장하려면 q.
 PARKING_DRIVE_ONLY_MAX_S = 30.0
@@ -528,6 +686,7 @@ def parking_logic_plan() -> dict:
         "exit_approach_s": PARKING_LOGIC_EXIT_APPROACH_M / v_exit if v_exit else 0.0,
         "exit_right_s": EXIT_RIGHT_DIST / v_exit if v_exit else 0.0,
         "exit_straight_s": EXIT_STRAIGHT_DIST / v_exit if v_exit else 0.0,
+        "exit_straight_max_s": EXIT_STRAIGHT_MAX_DIST / v_exit if v_exit else 0.0,
     }
 
 
@@ -540,8 +699,11 @@ def parking_sim_mount_timing() -> dict:
     }
 
 
-def build_parking_logic_mission(drive_only_s: float | None = None) -> ParkingLogicMission:
-    """``drive_only_s`` set (--drive-only): stay in SEARCH, never park, stop after it."""
+def build_parking_logic_mission(drive_only_s: float | None = None,
+                                exit_camera_stop: bool = False) -> ParkingLogicMission:
+    """``drive_only_s`` set (--drive-only): stay in SEARCH, never park, stop after it.
+    ``exit_camera_stop``: EXIT_STRAIGHT ends on the front-camera stop line, so its
+    time is only the safety cap (EXIT_STRAIGHT_MAX_DIST)."""
     plan = parking_logic_plan()
     return ParkingLogicMission(
         ParkingLogicConfig(
@@ -555,6 +717,7 @@ def build_parking_logic_mission(drive_only_s: float | None = None) -> ParkingLog
             search_ignore_s=PARKING_LOGIC_SEARCH_IGNORE_S,
             straight_steer=PARKING_STRAIGHT_STEER,
             search_steer=PARKING_LOGIC_SEARCH_STEER,
+            exit_straight_steer=PARKING_LOGIC_EXIT_STRAIGHT_STEER,
             arc_steer=PARKING_LOGIC_ARC_STEER,
             search_speed=PARKING_LOGIC_FORWARD_SPEED,
             forward_after_detect_speed=PARKING_LOGIC_FORWARD_AFTER_DETECT_SPEED,
@@ -574,9 +737,49 @@ def build_parking_logic_mission(drive_only_s: float | None = None) -> ParkingLog
             exit_speed=EXIT_SPEED,
             exit_approach_s=plan["exit_approach_s"],
             exit_right_s=plan["exit_right_s"],
-            exit_straight_s=plan["exit_straight_s"],
+            exit_straight_s=plan["exit_straight_max_s" if exit_camera_stop else "exit_straight_s"],
             straight_back_max_s=(PARKING_LOGIC_STRAIGHT_BACK_MAX_M / plan["straight_back_mps"]
                                  if plan["straight_back_mps"] else 0.0),
+        )
+    )
+
+
+def build_parallel_parking_mission() -> ParallelParkingMission:
+    plan = parallel_parking_plan()
+    return ParallelParkingMission(
+        ParallelParkingConfig(
+            enabled=PARALLEL_PARKING_ENABLED,
+            raw_angle_for_ros_zero_deg=PARKING_LIDAR_RAW_ANGLE_FOR_ROS_ZERO_DEG,
+            min_valid_mm=PARKING_LIDAR_MIN_VALID_MM,
+            corner_trigger_x_m=plan["corner_x_m"],
+            corner_gain_m_per_m=plan["corner_gain"],
+            car_band_y_m=PARALLEL_CAR_BAND_Y_M,
+            car_band_x_m=PARALLEL_CAR_BAND_X_M,
+            rear_stop_mm=PARALLEL_REAR_STOP_MM,
+            rear_sector_ros_deg=PARALLEL_REAR_SECTOR_ROS_DEG,
+            back_steer=PARALLEL_BACK_STEER,
+            arc_steer=PARALLEL_ARC_STEER,
+            align_steer=PARALLEL_ALIGN_STEER,
+            align_arc_m=plan["align_m"],
+            align_pause_s=PARALLEL_ALIGN_PAUSE_S,
+            forward_steer=PARKING_LOGIC_EXIT_STRAIGHT_STEER,
+            back_speed=PARALLEL_BACK_SPEED,
+            arc_speed=PARALLEL_ARC_SPEED,
+            exit_speed=PARALLEL_EXIT_SPEED,
+            back_mps=parking_pwm_to_mps(PARALLEL_BACK_SPEED),
+            arc_mps=parking_pwm_to_mps(PARALLEL_ARC_SPEED),
+            exit_mps=parking_pwm_to_mps(PARALLEL_EXIT_SPEED),
+            back_search_max_m=PARALLEL_BACK_SEARCH_MAX_M,
+            after_detect_m=PARALLEL_AFTER_DETECT_M,
+            arc_m=plan["arc_m"],
+            straight_in_m=plan["straight_m"],
+            exit_straight_m=PARALLEL_EXIT_STRAIGHT_M,
+            arc_from_lateral=PARALLEL_ARC_FROM_LATERAL,
+            lateral_nominal_m=PARALLEL_LATERAL_NOMINAL_M,
+            arc_gain_m_per_m=0.0,
+            straight_gain_m_per_m=plan["straight_gain"],
+            straight_adjust_max_m=PARALLEL_STRAIGHT_ADJUST_MAX_M,
+            park_hold_s=PARALLEL_HOLD_SEC,
         )
     )
 
@@ -684,6 +887,18 @@ def show_right_line_guide(result, window: str, phase: str, command: DriveCommand
         cv2.imshow(window + " BEV", result.bev_debug)
 
 
+def build_rear_lane_pair_guide() -> LanePairGuide:
+    """Two-line guide for the REAR camera: same detection, own lateral target."""
+    guide = build_lane_pair_guide()
+    guide.cfg = replace(guide.cfg, lateral_mode="center", target_ratio=REAR_GUIDE_TARGET_RATIO,
+                        horizon_y_ratio=REAR_GUIDE_HORIZON_Y_RATIO,
+                        vp_tol_ratio=REAR_GUIDE_VP_TOL_RATIO,
+                        # never learn the horizon here: the "left" line in the rear view is
+                        # not an aisle line, and one bad pair moves the horizon by 100+ px
+                        learn_horizon=False)
+    return guide
+
+
 def build_lane_pair_guide() -> LanePairGuide:
     return LanePairGuide(
         LanePairGuideConfig(
@@ -768,12 +983,31 @@ PARKING_PHASE_KO = {
 }
 
 
+PARALLEL_PHASE_KO = {
+    "START_PAUSE": "정지(평행주차 시작)",
+    "BACK_SEARCH": "직선 후진(왼쪽 차 탐색)",
+    "BACK_AFTER_DETECT": "왼쪽 차 감지 후 직선 후진",
+    "ARC_PAUSE": "정지(바퀴 좌측 미리 꺾기)",
+    "ARC_IN": "좌 풀락 후진(비스듬히 진입)",
+    "STRAIGHT_IN": "직선 후진(칸 진입)",
+    "ARC_ALIGN": "우 풀락 후진(각도 펴기)",
+    "PARK_HOLD": "주차 완료 정차",
+    "EXIT_ALIGN": "출차 우 풀락 전진",
+    "EXIT_STRAIGHT_OUT": "출차 직선 전진",
+    "EXIT_ARC": "출차 좌 풀락 전진",
+    "EXIT_STRAIGHT": "출차 직진",
+    "DONE": "완료(정지)",
+    "ABORTED": "중단(왼쪽 차 못 찾음, 정지)",
+}
+
+
 def parking_phase_label(state) -> str:
     """'3/10 REVERSE_BACK(우 풀락 후진)' — step number in the enum's order."""
     members = list(type(state))
+    ko = PARALLEL_PHASE_KO if type(state).__name__ == "ParallelParkingState" else PARKING_PHASE_KO
     return (
         f"{members.index(state) + 1}/{len(members)} "
-        f"{state.name}({PARKING_PHASE_KO.get(state.name, '')})"
+        f"{state.name}({ko.get(state.name, '')})"
     )
 
 
@@ -1243,6 +1477,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-guide", action="store_true",
                         help="parking_logic: disable the SEARCH camera heading guide and drive "
                              "straight on PARKING_LOGIC_SEARCH_STEER only (front camera not opened)")
+    parser.add_argument("--parallel-test", "--parallel_test", "--parrarel_test", "--parrarel-test",
+                        dest="parallel_test", action="store_true",
+                        help="parking_logic: park as usual, then record the LiDAR (left-side car "
+                             "flanks marked) from the moment the exit starts until q")
+    parser.add_argument("--parallel-only", "--parallel_only", dest="parallel_only", action="store_true",
+                        help="parking_logic: skip the perpendicular parking; the car already stands at "
+                             "the exit stop pose and 't' starts the parallel parking (LiDAR recorded)")
+    parser.add_argument("--no-parallel", action="store_true",
+                        help="parking_logic: stop after the perpendicular exit, no parallel parking")
     parser.add_argument("--lidar-record", action="store_true",
                         help="parking_logic: record raw LiDAR, scans, line segments, car faces and "
                              "top-down images to Log/lidar_<time>/")
@@ -1354,7 +1597,7 @@ def main() -> None:
     parking_sim_guide = parking_sim and PARKING_SIM_USE_CAMERA_GUIDE
     # parking_logic --no-guide: SEARCH drives straight on PARKING_LOGIC_SEARCH_STEER
     # only; the front camera (used solely for that guide) is not opened.
-    parking_logic_guide = parking_logic and not args.no_guide
+    parking_logic_guide = parking_logic and not args.no_guide and not args.parallel_only
     # ``camera`` is the FRONT camera everywhere (parking_logic uses it for the
     # SEARCH vanishing-point guide); parking_logic additionally opens the REAR
     # camera for the line-follow reverse.
@@ -1367,6 +1610,7 @@ def main() -> None:
             width=args.camera_width,
             height=args.camera_height,
             fps=args.camera_fps,
+            fourcc=PARKING_CAMERA_FOURCC if parking_logic else "",
         )
     )
     rear_camera = CameraReader(
@@ -1376,6 +1620,7 @@ def main() -> None:
             width=args.camera_width,
             height=args.camera_height,
             fps=args.camera_fps,
+            fourcc=PARKING_CAMERA_FOURCC,
         )
     ) if (parking_logic and not args.drive_only) else None   # --drive-only never uses it
     motor = ArduinoMotorController(
@@ -1403,7 +1648,8 @@ def main() -> None:
     # parking_sim's guide steers on the vanishing point of the two fitted lines —
     # no model inference — so parking_sim never needs YOLO loaded.
     lane_detector = (
-        None if (parking_sim or args.mode == "manual") else build_lane_detector(args)
+        None if (parking_sim or args.mode == "manual" or (parking_logic and args.parallel_only))
+        else build_lane_detector(args)
     )
     lidar_config = LidarConfig(
         port=LIDAR_PORT,
@@ -1415,8 +1661,11 @@ def main() -> None:
         min_speed_scale=LIDAR_MIN_SPEED_SCALE,
     )
     # --lidar-record / --drive-only (parking_logic): record what the LiDAR sees.
-    lidar_record = parking_logic and (args.lidar_record or args.drive_only)
-    if (args.lidar_record or args.drive_only) and not parking_logic:
+    parallel_test = parking_logic and args.parallel_test and not args.drive_only
+    parallel_only = bool(parking_logic and args.parallel_only and not args.drive_only)
+    lidar_record = parking_logic and (args.lidar_record or args.drive_only or args.parallel_test
+                                      or parallel_only)
+    if (args.lidar_record or args.drive_only or args.parallel_test or args.parallel_only) and not parking_logic:
         print("--lidar-record / --drive-only are --mode parking_logic options; ignored.")
     if lidar_record and not USE_LIDAR:
         print("WARNING: --lidar-record needs USE_LIDAR = True; nothing will be recorded.")
@@ -1428,9 +1677,13 @@ def main() -> None:
         shape=ShapeConfig(
             raw_angle_for_ros_zero_deg=PARKING_LIDAR_RAW_ANGLE_FOR_ROS_ZERO_DEG,
             min_valid_mm=PARKING_LIDAR_MIN_VALID_MM,
-            face_sector_ros_deg=PARKING_RECORD_FACE_SECTOR_ROS_DEG,
-            face_min_len_m=PARKING_RECORD_FACE_LEN_M[0],
-            face_max_len_m=PARKING_RECORD_FACE_LEN_M[1],
+            face_side="left" if (parallel_test or parallel_only) else "right",
+            face_sector_ros_deg=(PARKING_PARALLEL_TEST_FACE_SECTOR_ROS_DEG if (parallel_test or parallel_only)
+                                 else PARKING_RECORD_FACE_SECTOR_ROS_DEG),
+            face_min_len_m=(PARKING_PARALLEL_TEST_FACE_LEN_M if (parallel_test or parallel_only)
+                            else PARKING_RECORD_FACE_LEN_M)[0],
+            face_max_len_m=(PARKING_PARALLEL_TEST_FACE_LEN_M if (parallel_test or parallel_only)
+                            else PARKING_RECORD_FACE_LEN_M)[1],
             face_max_tilt_deg=PARKING_RECORD_FACE_MAX_TILT_DEG,
             wedge_sector_ros_deg=PARKING_LOGIC_SEARCH_SECTOR_ROS_DEG,
             wedge_detect_mm=PARKING_SEARCH_DETECT_MM,
@@ -1438,7 +1691,8 @@ def main() -> None:
         view=TopDownView(lidar_behind_front_m=PARKING_LIDAR_BEHIND_FRONT_M),
         png_every=PARKING_RECORD_PNG_EVERY,
         pwm_to_mps=parking_pwm_to_mps,
-        meta=dict(mode=args.mode, drive_only=bool(args.drive_only), drive_only_s=args.drive_only_s,
+        meta=dict(mode=args.mode, parallel_test=bool(parallel_test), parallel_only=parallel_only,
+                  drive_only=bool(args.drive_only), drive_only_s=args.drive_only_s,
                   search_speed=PARKING_LOGIC_FORWARD_SPEED, search_steer_trim=PARKING_LOGIC_SEARCH_STEER,
                   guide=(PARKING_GUIDE_METHOD if parking_logic_guide else "off"),
                   speed_mps_at_255=PARKING_SPEED_MPS_AT_255, pwm_deadband=PARKING_PWM_DEADBAND,
@@ -1472,8 +1726,12 @@ def main() -> None:
         )
     )
     parking_sim_mission = build_timed_parking_mission()
+    # Exit straight ended by the front camera needs the front camera object.
+    exit_camera_stop = bool(parking_logic and EXIT_STRAIGHT_CAMERA_STOP and camera is not None
+                            and not args.drive_only)
     parking_logic_mission = build_parking_logic_mission(
-        args.drive_only_s if (parking_logic and args.drive_only) else None
+        args.drive_only_s if (parking_logic and args.drive_only) else None,
+        exit_camera_stop=exit_camera_stop,
     )
     # Closed-loop LINE_FOLLOW pipeline frames so far; drives the staged stop
     # arming (counted per processed frame, immune to model-loading stalls).
@@ -1518,8 +1776,8 @@ def main() -> None:
                 rear_camera = None
         if lidar is not None:
             lidar.open()
-        if lidar_recorder is not None:
-            lidar_recorder.open()
+        if lidar_recorder is not None and not parallel_test:
+            lidar_recorder.open()   # --parallel-test opens it when the exit starts
         logger.open()
 
         print("Keys: q quit, t start/resume, space stop + manual, +/- max speed, l toggle log.")
@@ -1702,7 +1960,7 @@ def main() -> None:
                 f"({_p['exit_approach_s']:.2f}s) -> exit right steer {EXIT_RIGHT_STEER:+d} "
                 f"{EXIT_RIGHT_DIST:.2f} m ({_p['exit_right_s']:.2f}s) -> exit straight "
                 f"{EXIT_STRAIGHT_DIST:.2f} m ({_p['exit_straight_s']:.2f}s) -> "
-                + ("auto lane driving." if EXIT_RESUME_AUTO else "keep straight.")
+                + ("auto lane driving." if EXIT_RESUME_AUTO else "stop.")
             )
             resume_auto = False
             print(
@@ -1717,6 +1975,57 @@ def main() -> None:
                 print(f"--drive-only: 주차하지 않고 탐색 직진만 합니다 ({limit}). "
                       "스페이스 = 정지, q = 종료+기록 저장.", flush=True)
             drive_only_end_logged = False
+            # Parallel-bay parking: runs after the perpendicular exit has stopped, or from
+            # the start with --parallel-only (car already standing at that stop pose).
+            parallel_mission = build_parallel_parking_mission()
+            parallel_wanted = bool(PARALLEL_PARKING_ENABLED and not args.no_parallel
+                                   and not args.drive_only and lidar is not None)
+            parallel_active = bool(parallel_only and parallel_wanted)
+            parallel_phase_logger = ParkingPhaseLogger("parking_parallel")
+            parallel_arc_logged = False
+            parallel_rear_logged = False
+            if parallel_only and not parallel_wanted:
+                print("--parallel-only: 평행주차를 실행할 수 없습니다 (PARALLEL_PARKING_ENABLED / LiDAR 확인).",
+                      flush=True)
+            if parallel_wanted:
+                _pc = parallel_mission.config
+                _pp = parallel_parking_plan()
+                print(
+                    f"Parking_parallel ({_pp['entry_deg']:.0f} -> {_pp['final_deg']:.1f} deg, "
+                    f"R={PARALLEL_TURN_RADIUS_M:.2f} m): "
+                    f"straight reverse until the left car's front corner is at {_pp['corner_x_m']:+.2f} m "
+                    f"(give up after {PARALLEL_BACK_SEARCH_MAX_M:.1f} m) -> left-lock reverse "
+                    f"{_pp['arc_m']:.2f} m ({_pp['arc_m'] / _pc.arc_mps:.1f}s) -> straight reverse "
+                    f"{_pp['straight_m']:.2f} m ({_pp['straight_m'] / _pc.back_mps:.1f}s"
+                    + (", +-lateral" if PARALLEL_ARC_FROM_LATERAL else "") + ") "
+                    + (f"-> right-lock reverse {_pp['align_m']:.2f} m ({_pp['align_m'] / _pc.arc_mps:.1f}s) "
+                       if _pp["align_m"] > 0 else "")
+                    + f"-> hold {PARALLEL_HOLD_SEC:.0f}s -> retrace the entry forward -> straight "
+                    f"{PARALLEL_EXIT_STRAIGHT_M:.1f} m."
+                    + (f"  rear stop {PARALLEL_REAR_STOP_MM:.0f} mm." if PARALLEL_REAR_STOP_MM > 0 else "")
+                    + ("  [--parallel-only: 't' 로 바로 시작]" if parallel_only else ""),
+                    flush=True,
+                )
+            # Rear-camera two-line guide: steers EXIT_STRAIGHT (exit_camera_stop) and is
+            # shown/logged by --parallel-test from the moment the exit starts.
+            rear_guide = (build_rear_lane_pair_guide()
+                          if (rear_camera is not None and (REAR_GUIDE_ENABLED or parallel_test)) else None)
+            rear_guide_file = None
+            rear_guide_n = 0
+            exit_stop_cfg = replace(
+                line_cfg,
+                horizontal_min_dev_deg=EXIT_STOP_LINE_MIN_DEV_DEG,
+                horizontal_min_len_frac=EXIT_STOP_LINE_MIN_LEN_FRAC,
+                horizontal_max_y_ratio=EXIT_STOP_FAR_Y_MAX,
+            )
+            exit_stop_hits = 0
+            exit_last_far = None      # last far_y seen in EXIT_STRAIGHT
+            exit_straight_prev = False
+            exit_stop_n = 0
+            if exit_camera_stop:
+                print(f"출차 직진: 후방카메라 선 조향 + 전방카메라 가로선 정지 "
+                      f"(far_y >= {EXIT_STOP_FAR_Y_RATIO:.2f}, 못 보면 {EXIT_STRAIGHT_MAX_DIST:.1f} m 에서 정지).",
+                      flush=True)
             phase_logger = ParkingPhaseLogger("parking_logic")
             straight_plan_logged = False
             while True:
@@ -1727,7 +2036,7 @@ def main() -> None:
                     ret, front_frame = camera.read()
                     if not ret:
                         front_frame = None
-                if rear_camera is not None:
+                if rear_camera is not None and rear_camera.capture is not None:
                     ret_r, rear_frame = rear_camera.read()
                     if not ret_r:
                         rear_frame = None
@@ -1739,7 +2048,8 @@ def main() -> None:
                         last_lidar_scan = None
 
                 if drive_started:
-                    parking_command = parking_logic_mission.step(last_lidar_scan)
+                    parking_command = (parallel_mission if parallel_active
+                                       else parking_logic_mission).step(last_lidar_scan)
                     command = parking_command or DriveCommand(steer=0, speed=0, reason="parking_logic_idle")
                 elif free_input is not None:
                     command = _free_manual_command(free_input)
@@ -1748,10 +2058,10 @@ def main() -> None:
 
                 # SEARCH (+ FORWARD_AFTER_DETECT when PARKING_LOGIC_GUIDE_IN_FORWARD):
                 # FRONT camera guide (PARKING_GUIDE_METHOD) holds the heading straight.
-                guide_phase = parking_logic_mission.in_initial_straight or (
+                guide_phase = (not parallel_active) and (parking_logic_mission.in_initial_straight or (
                     PARKING_LOGIC_GUIDE_IN_FORWARD
                     and parking_logic_mission.state.name == "FORWARD_AFTER_DETECT"
-                )
+                ))
                 if (parking_logic_guide and right_guide is not None
                         and front_frame is not None and (guide_phase or not drive_started)):
                     # lane_pair(좌우 선 1개씩 -> 가운데) 또는 right_line 가이드 (예전 왼쪽 2선 소실점 대신).
@@ -1921,22 +2231,147 @@ def main() -> None:
                     print(f"[parking_logic][follow] {parking_logic_mission.state.name} "
                           f"t={parking_logic_mission._elapsed:.2f}s "
                           f"steer={command.steer:+d} speed={command.speed:+d}", flush=True)
+                # --- EXIT_STRAIGHT: rear camera steers, front camera stops ---------------
+                exit_straight_active = bool(exit_camera_stop and drive_started
+                                            and parking_logic_mission.in_exit_straight)
+                if exit_straight_active and not exit_straight_prev and rear_guide is not None:
+                    # Entering the straight: drop everything the guide learned while the car
+                    # was turning (lane width / vanishing point from lines that were not lanes).
+                    rear_guide.reset()
+                exit_straight_prev = exit_straight_active
+                rear_res = None
+                if rear_guide is not None and rear_frame is not None and (
+                    (exit_straight_active and REAR_GUIDE_ENABLED)
+                    or ((parallel_test or parallel_active) and lidar_recorder is not None
+                        and lidar_recorder.dir is not None)
+                ):
+                    rear_res = rear_guide.update(rear_frame, draw=True)
+                if exit_straight_active:
+                    if (REAR_GUIDE_ENABLED and rear_res is not None and rear_res.heading is not None
+                            and rear_res.right is not None and rear_res.state in ("both", "right_only")):
+                        # Direction comes from the image-right line alone (the parallel-bay
+                        # line): where it meets the horizon is the vanishing point.
+                        _h = rear_frame.shape[0]
+                        _w = rear_frame.shape[1]
+                        _yh = REAR_GUIDE_HORIZON_Y_RATIO * _h
+                        _rhead = (rear_res.right[0] * _yh + rear_res.right[1] - _w / 2.0) / (_w / 2.0)
+                        _rlat = (rear_res.lateral or 0.0) if (
+                            REAR_GUIDE_USE_LATERAL and rear_res.state == "both") else 0.0
+                        _raw = (REAR_GUIDE_LAT_SIGN * LANE_GUIDE_K_LAT * _rlat
+                                + REAR_GUIDE_HEAD_SIGN * LANE_GUIDE_K_HEAD * _rhead)
+                        _g = int(clamp(round(_raw), -REAR_GUIDE_STEER_LIMIT, REAR_GUIDE_STEER_LIMIT))
+                        command = DriveCommand(
+                            steer=int(clamp(_g + PARKING_LOGIC_EXIT_STRAIGHT_STEER, -100, 100)),
+                            speed=command.speed, reason=command.reason + f"+rear_{rear_res.state}",
+                        )
+                    if display_enabled and rear_res is not None and rear_res.debug is not None \
+                            and not parallel_test:
+                        cv2.imshow("rear lane guide", rear_res.debug)
+                    if front_frame is not None:
+                        _fdbg = front_frame.copy() if display_enabled else None
+                        _far = _scan_far_y(front_frame, exit_stop_cfg, _fdbg)
+                        exit_stop_n += 1
+                        _passed = (_far is None and exit_last_far is not None
+                                   and exit_last_far >= EXIT_STOP_FAR_Y_RATIO - EXIT_STOP_PASSED_MARGIN)
+                        if _far is not None and _far >= EXIT_STOP_FAR_Y_RATIO:
+                            exit_stop_hits += 1
+                        elif _passed:
+                            exit_stop_hits = EXIT_STOP_CONFIRM_FRAMES   # slid out under the view
+                        else:
+                            exit_stop_hits = 0
+                        if _far is not None:
+                            exit_last_far = _far
+                        if exit_stop_n % 10 == 1:
+                            print(f"[exit-straight] front far_y={'--' if _far is None else f'{_far:.2f}'}"
+                                  f"/{EXIT_STOP_FAR_Y_RATIO:.2f}  rear="
+                                  f"{'--' if rear_res is None else rear_res.state}  steer={command.steer:+d}",
+                                  flush=True)
+                        if _fdbg is not None:
+                            _ty = int(EXIT_STOP_FAR_Y_RATIO * _fdbg.shape[0])
+                            cv2.line(_fdbg, (0, _ty), (_fdbg.shape[1] - 1, _ty), (0, 255, 255), 1)
+                            cv2.putText(_fdbg, f"far_y={'--' if _far is None else f'{_far:.2f}'} "
+                                        f"stop>={EXIT_STOP_FAR_Y_RATIO:.2f} hits={exit_stop_hits}",
+                                        (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
+                            cv2.imshow("exit stop line (front)", _fdbg)
+                        if (exit_stop_hits >= EXIT_STOP_CONFIRM_FRAMES
+                                and parking_logic_mission.stop_exit_straight()):
+                            print("[exit-straight] 전방 가로선 "
+                                  + (f"far_y={_far:.2f} >= {EXIT_STOP_FAR_Y_RATIO:.2f}" if _far is not None
+                                     else f"{exit_last_far:.2f} 까지 내려온 뒤 화면 밑으로 지나감")
+                                  + " -> 정지.", flush=True)
+                            command = DriveCommand(steer=0, speed=0, reason="parking_logic_exit_stop_line")
                 motor.send(command.steer, command.speed if motor_enabled else 0)
-                if lidar_recorder is not None:
+                if lidar_recorder is not None and lidar_recorder.dir is None and parallel_test:
+                    # --parallel-test: nothing is kept until the exit starts
+                    lidar.measure_queue.clear()
+                    lidar.scan_queue.clear()
+                    if drive_started and parking_logic_mission.state.name.startswith("EXIT"):
+                        print("[parallel-test] 출차 시작 -> LiDAR 기록 시작 (q 로 종료하면 저장).", flush=True)
+                        lidar_recorder.open()
+                if lidar_recorder is not None and lidar_recorder.dir is not None:
                     lidar_recorder.log_frame(
                         frame_count, drive_started,
-                        parking_logic_mission.state.name if drive_started else "WAITING",
+                        ((parallel_mission if parallel_active else parking_logic_mission).state.name
+                         if drive_started else "WAITING"),
                         command.steer, command.speed if motor_enabled else 0, command.reason,
                     )
                     top = lidar_recorder.poll(lidar)
                     if display_enabled and top is not None:
                         cv2.imshow("lidar top-down", top)
+                if ((parallel_test or parallel_active) and rear_res is not None
+                        and lidar_recorder is not None and lidar_recorder.dir is not None):
+                    rres = rear_res
+                    rear_guide_n += 1
+                    if rear_guide_file is None:
+                        (lidar_recorder.dir / "rear").mkdir(exist_ok=True)
+                        rear_guide_file = open(lidar_recorder.dir / "rear_guide.csv", "w", encoding="utf-8")
+                        rear_guide_file.write("t_s,frame,phase,state,n_left,n_right,lateral,heading" + chr(10))
+                    _ph = ((parallel_mission if parallel_active else parking_logic_mission).state.name
+                           if drive_started else "WAITING")
+                    _lat = "" if rres.lateral is None else f"{rres.lateral:.4f}"
+                    _hd = "" if rres.heading is None else f"{rres.heading:.4f}"
+                    rear_guide_file.write(f"{time.monotonic() - lidar_recorder.t0:.3f},{frame_count},{_ph},"
+                                          f"{rres.state},{rres.n_left},{rres.n_right},{_lat},{_hd}" + chr(10))
+                    if rres.debug is not None:
+                        if rear_guide_n % 10 == 1:
+                            cv2.imwrite(str(lidar_recorder.dir / "rear" / f"rear_{rear_guide_n:05d}.jpg"), rres.debug)
+                            # raw frame too, so the guide can be re-run offline on clean pixels
+                            cv2.imwrite(str(lidar_recorder.dir / "rear" / f"raw_{rear_guide_n:05d}.jpg"), rear_frame)
+                            rear_guide_file.flush()
+                        if display_enabled:
+                            cv2.imshow("rear lane guide (parallel-test)", rres.debug)
+                    if rear_guide_n % 30 == 1:
+                        print(f"[parallel-test][rear] {_ph} lines={rres.state} L={rres.n_left} R={rres.n_right} "
+                              f"lat={_lat or '--'} head={_hd or '--'}", flush=True)
                 if (args.drive_only and not drive_only_end_logged
                         and command.reason.startswith("parking_logic_drive_only_end")):
                     drive_only_end_logged = True
                     print(f"[drive-only] {args.drive_only_s:.0f}s 주행 끝 -> 정지. "
                           "q 로 종료하면 LiDAR 기록이 저장됩니다.", flush=True)
-                if drive_started:
+                if drive_started and parallel_active:
+                    parallel_phase_logger.update(parallel_mission.state, command, frame_count)
+                    if not parallel_arc_logged and parallel_mission.state.name == "ARC_PAUSE":
+                        parallel_arc_logged = True
+                        _lat = parallel_mission.lateral_mm
+                        _cx = parallel_mission.corner_x_at_trigger_m
+                        print("[parking_parallel] 시작 위치: 앞 모서리 "
+                              + ("--" if _cx is None else f"{_cx:+.2f} m")
+                              + ", 왼쪽 차 옆면까지 "
+                              + ("--" if _lat is None else f"{_lat / 1000:.2f} m")
+                              + f" -> 좌 풀락 후진 {parallel_mission.arc_plan_m:.2f} m, "
+                              f"직선 후진 {parallel_mission.straight_plan_m:.2f} m "
+                              f"({parallel_mission.arc_plan_src})", flush=True)
+                    if (parallel_mission.stopped_by_rear and not parallel_rear_logged):
+                        parallel_rear_logged = True
+                        print(f"[parking_parallel] 뒤쪽 {PARALLEL_REAR_STOP_MM:.0f} mm 안에 물체 -> 그 자리에서 정차.",
+                              flush=True)
+                    if parallel_mission.done:
+                        print("[parking_parallel] "
+                              + ("중단: 왼쪽에 차를 못 찾았습니다 -> 정지." if parallel_mission.aborted
+                                 else "평행주차 + 출차 완료 -> 정지."), flush=True)
+                        drive_started = False
+                        motor.stop()
+                elif drive_started:
                     phase_logger.update(parking_logic_mission.state, command, frame_count)
                     if parking_logic_mission.exit_done and EXIT_RESUME_AUTO:
                         if camera is not None and lane_detector is not None:
@@ -1949,6 +2384,26 @@ def main() -> None:
                               "(--no-guide) -> cannot resume auto; stopping.", flush=True)
                         drive_started = False
                         motor.stop()
+                    elif parking_logic_mission.exit_done:
+                        motor.stop()
+                        if parallel_wanted:
+                            # keep driving: the parallel mission starts from this stop pose
+                            parallel_active = True
+                            print("[parking_logic] exit done -> 평행주차 시작.", flush=True)
+                        else:
+                            print("[parking_logic] exit done -> 정지 (EXIT_RESUME_AUTO = False).", flush=True)
+                            drive_started = False
+                        if exit_camera_stop and camera is not None:
+                            # The straight has stopped: the front camera is no longer needed.
+                            camera.release()
+                            camera = None
+                            print("[parking_logic] 직진 정지 -> 전방 카메라 끔.", flush=True)
+                            if display_enabled:
+                                for _w in ("exit stop line (front)", "parking_logic guide"):
+                                    try:
+                                        cv2.destroyWindow(_w)
+                                    except cv2.error:
+                                        pass
                     if (not straight_plan_logged
                             and parking_logic_mission.state.name == "STOP_PAUSE"):
                         straight_plan_logged = True
@@ -1963,13 +2418,17 @@ def main() -> None:
                 if frame_count % PRINT_EVERY_N_FRAMES == 0:
                     print(
                         f"frame={frame_count} "
-                        f"phase={parking_phase_label(parking_logic_mission.state) if drive_started else 'waiting'} "
+                        f"phase={parking_phase_label((parallel_mission if parallel_active else parking_logic_mission).state) if drive_started else 'waiting'} "
                         f"steer={command.steer:+d} "
                         f"speed={command.speed:+d} reason={command.reason} "
                         # 디버그: LiDAR 점 개수 + 첫 차량 감지 구간(오른쪽) 최소거리.
                         # right_mm 가 PARKING_SEARCH_DETECT_MM 이하로 내려가야 차량 감지 -> 정지 -> 후진.
+                        # 평행주차 중에는 왼쪽 차의 (앞 모서리 x, 옆 거리)를 찍는다. x 가 시작 위치 값까지 올라오면 진입 시작.
                         f"lidar_pts={0 if last_lidar_scan is None else len(last_lidar_scan)} "
-                        f"right_mm={parking_logic_mission._sector_min_mm(last_lidar_scan, PARKING_LOGIC_SEARCH_SECTOR_ROS_DEG):.0f}",
+                        + ("left_car(front_x,lateral)=" + (lambda c: "--" if c is None else f"{c[0]:+.2f},{c[1]:.2f}")(
+                            parallel_mission._left_car(last_lidar_scan))
+                           if parallel_active else
+                           f"right_mm={parking_logic_mission._sector_min_mm(last_lidar_scan, PARKING_LOGIC_SEARCH_SECTOR_ROS_DEG):.0f}"),
                         flush=True,
                     )
 

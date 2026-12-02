@@ -102,3 +102,15 @@ def test_recorder_writes_run_folder(tmp_path) -> None:
     assert len(list((run / "topdown").glob("*.png"))) == 3
     summary = (run / "summary.txt").read_text(encoding="utf-8")
     assert "scans 3" in summary and "distinct car faces (seen in >= 2 scans): 1" in summary
+
+
+def test_left_side_car_flank_is_a_face_only_when_asked() -> None:
+    from dataclasses import replace
+    walls = [((-1.6, 0.8), (-0.61, 0.8))]                    # 0.99 m flank on the LEFT, behind
+    pts, _ = scan_to_xy(_scan(walls, noise_mm=5.0), CFG)
+    segs = extract_segments(pts, CFG)
+    assert find_faces(segs, CFG) == []                       # default looks right
+    left = replace(CFG, face_side="left", face_sector_ros_deg=(85.0, 165.0),
+                   face_min_len_m=0.6, face_max_len_m=1.2)
+    faces = find_faces(segs, left)
+    assert len(faces) == 1 and abs(faces[0].cy - 0.8) < 0.03 and faces[0].length > 0.85

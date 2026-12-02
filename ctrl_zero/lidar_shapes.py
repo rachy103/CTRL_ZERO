@@ -36,7 +36,8 @@ class ShapeConfig:
     face_min_len_m: float = 0.42
     face_max_len_m: float = 0.75
     face_max_tilt_deg: float = 20.0
-    face_lateral_m: tuple[float, float] = (0.4, 2.6)            # distance to the right
+    face_lateral_m: tuple[float, float] = (0.4, 2.6)            # distance to that side
+    face_side: str = "right"                                    # "right", "left" or "both"
     # Legacy first-car wedge, recorded for comparison with the face detector.
     wedge_sector_ros_deg: tuple[float, float] = (270.0, 275.0)
     wedge_detect_mm: float = 2500.0
@@ -159,7 +160,8 @@ def find_faces(segments: list[Segment], cfg: ShapeConfig) -> list[Segment]:
             continue
         if s.tilt_deg > cfg.face_max_tilt_deg:
             continue
-        if not lo <= -s.cy <= hi:
+        lateral = {"right": -s.cy, "left": s.cy}.get(cfg.face_side, abs(s.cy))
+        if not lo <= lateral <= hi:
             continue
         faces.append(s)
     return sorted(faces, key=lambda f: f.cx)
@@ -230,7 +232,7 @@ def draw_topdown(points: np.ndarray, segments: list[Segment], faces: list[Segmen
         cv2.line(img, px(s.x0, s.y0), px(s.x1, s.y1), (0, 220, 255), 2)
     for i, s in enumerate(faces):
         cv2.line(img, px(s.x0, s.y0), px(s.x1, s.y1), (60, 255, 60), 4)
-        cv2.putText(img, f"F{i} x={s.cx:+.2f} d={-s.cy:.2f} {s.length:.2f}m",
+        cv2.putText(img, f"F{i} x={s.cx:+.2f} d={abs(s.cy):.2f} {s.length:.2f}m",
                     (px(s.cx, s.cy)[0] + 6, px(s.cx, s.cy)[1] + 4),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.4, (60, 255, 60), 1, cv2.LINE_AA)
     for i, text in enumerate(lines or []):

@@ -111,7 +111,7 @@ def face_tracks(observations: list[ScanObservation], gap_m: float = 0.35) -> lis
     Each group is one physical car face seen over several rotations.
     """
     sightings = sorted(
-        (o.s_m + f.cx, -f.cy, f.length, f.tilt_deg, o.index)
+        (o.s_m + f.cx, abs(f.cy), f.length, f.tilt_deg, o.index)
         for o in observations for f in o.faces
     )
     tracks: list[list[tuple]] = []
