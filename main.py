@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import math
 import sys
 import threading
@@ -230,7 +231,7 @@ PARALLEL_HOLD_SEC = 5.0            # 주차 후 정차 시간(초)
 # 출차: 들어온 구간들을 거꾸로, 같은 조향·같은 PWM 크기(전진)·실제로 달린 시간만큼 되짚는다.
 # 안전 정지로 중간에 섰으면 거기까지만 되짚는다. 아래 PWM 은 그 뒤 마지막 직진에만 쓴다.
 PARALLEL_EXIT_SPEED = 150
-PARALLEL_EXIT_STRAIGHT_M = 2.2     # 출차 곡선 뒤 직진 거리(m): OUT 선을 앞바퀴가 넘을 때까지
+PARALLEL_EXIT_STRAIGHT_M = 3.54    # 출차 곡선 뒤 직진 거리(m): OUT 선을 앞바퀴가 넘을 때까지 (PWM 150 에서 약 7.9초)
 # [안전 정지] 진입 중 뒤~오른쪽 뒤(ROS 160~240, 뒤차 방향)에 이 거리(mm) 안으로 뭔가 잡히면
 #   그 자리에서 정차한다. LiDAR 는 뒤끝에서 4 cm 안쪽이라 400 이면 차체 기준 10 cm 남짓. 0 = 끔.
 PARALLEL_REAR_STOP_MM = 400.0
@@ -519,6 +520,14 @@ LANE_GUIDE_STEER_SIGN = 1.0
 LANE_GUIDE_STEER_LIMIT = 60
 LANE_GUIDE_EMA_ALPHA = 0.4                # 지수평활 (1 = 필터 없음)
 LANE_GUIDE_HOLD_S = 0.5                   # 한쪽 선을 놓쳐도 이 시간까지 마지막 선 유지
+# 한쪽 선만 남았을 때의 조향 (첫 직진):
+#   "hold"   : 두 선이 다 보이던 마지막 구간의 조향(중앙값)을 그대로 유지한다.
+#              남은 한 선으로는 조향하지 않는다. 두 선이 다시 보이면 원래대로 따라간다.
+#   "heading": 남은 한 선의 방향(소실점)만 맞춘다. 옆 위치는 건드리지 않는다.
+#   "width"  : 예전 동작. 기억해 둔 차선 폭으로 가운데를 추정해 계속 따라간다
+#              (기억한 폭이 틀리면 남은 선 쪽으로 꺾인다).
+LANE_GUIDE_ONE_LINE_MODE = "hold"
+LANE_GUIDE_ONE_LINE_HOLD_WINDOW_S = 1.0   # "hold": 이 시간 동안의 두 선 조향 중앙값을 유지값으로 쓴다
 # (center 모드) 한쪽만 보이면 두 선이 같이 보였을 때 기억한 차선 폭으로 목표를 추정한다.
 # 한 번도 같이 못 봤으면 임의 폭을 쓰지 않고 방향(소실점)만 유지한다.
 LANE_GUIDE_DEFAULT_WIDTH_RATIO = 0.9      # (사용 안 함, 호환용)
@@ -859,6 +868,28 @@ def apply_right_line_guide(guide: RightLineGuide, frame, command: DriveCommand, 
         result = guide.update(frame, draw=RIGHT_GUIDE_DEBUG_DRAW)
     if not active or command.speed == 0:
         return command, result
+    if isinstance(guide, LanePairGuide) and LANE_GUIDE_ONE_LINE_MODE != "width":
+        # One line left: do not keep chasing a centre built from a remembered lane width.
+        now = time.monotonic()
+        hist = getattr(guide, "_both_steer_hist", None)
+        if hist is None:
+            hist = guide._both_steer_hist = []
+        if result.state == "both" and result.steer is not None:
+            hist.append((now, result.steer))
+            while hist and now - hist[0][0] > LANE_GUIDE_ONE_LINE_HOLD_WINDOW_S:
+                hist.pop(0)
+        elif result.state in ("left_only", "right_only"):
+            if LANE_GUIDE_ONE_LINE_MODE == "heading" and result.heading is not None:
+                one = clamp(round(LANE_GUIDE_STEER_SIGN * LANE_GUIDE_K_HEAD * result.heading),
+                            -LANE_GUIDE_STEER_LIMIT, LANE_GUIDE_STEER_LIMIT)
+                tag = "heading"
+            else:
+                vals = sorted(v for _t, v in hist)
+                one = vals[len(vals) // 2] if vals else 0      # never saw both lines: trim only
+                tag = "hold"
+            steer = int(clamp(one + trim, -100, 100))
+            return DriveCommand(steer=steer, speed=command.speed,
+                                reason=command.reason + f"+rguide_{result.state}_{tag}"), result
     if result.steer is not None:
         steer = int(clamp(result.steer + trim, -100, 100))
         return DriveCommand(steer=steer, speed=command.speed,
@@ -871,6 +902,42 @@ def apply_right_line_guide(guide: RightLineGuide, frame, command: DriveCommand, 
     scale = 0.0 if RIGHT_GUIDE_LOST_ACTION == "stop" else RIGHT_GUIDE_LOST_SPEED_SCALE
     return DriveCommand(steer=command.steer, speed=int(round(command.speed * scale)),
                         reason=command.reason + f"+rguide_lost_{RIGHT_GUIDE_LOST_ACTION}"), result
+
+
+class FrontGuideLog:
+    """Records the first straight (front lane guide): one csv row per frame and the raw
+    front frame every ``every`` frames, in Log/front_<time>/.  Opened on first use."""
+
+    def __init__(self, root: Path, every: int = 5):
+        self.root, self.every = Path(root), max(1, int(every))
+        self.dir: Path | None = None
+        self.file = None
+        self.n = 0
+        self.t0 = 0.0
+
+    def log(self, frame_bgr, result, command: DriveCommand, phase: str, frame_count: int) -> None:
+        if self.dir is None:
+            self.dir = self.root / ("front_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
+            self.dir.mkdir(parents=True, exist_ok=True)
+            self.file = open(self.dir / "front_guide.csv", "w", encoding="utf-8")
+            self.file.write("t_s,frame,phase,state,n_left,n_right,lateral,heading,guide_steer,applied_steer,speed,reason" + chr(10))
+            self.t0 = time.monotonic()
+            print(f"[front-guide] recording the first straight to {self.dir}", flush=True)
+        self.n += 1
+        lat = "" if getattr(result, "lateral", None) is None else f"{result.lateral:.4f}"
+        head = "" if getattr(result, "heading", None) is None else f"{result.heading:.4f}"
+        gs = "" if result.steer is None else str(result.steer)
+        self.file.write(f"{time.monotonic() - self.t0:.3f},{frame_count},{phase},{result.state},"
+                        f"{getattr(result, 'n_left', '')},{getattr(result, 'n_right', '')},{lat},{head},{gs},"
+                        f"{command.steer},{command.speed},{command.reason}" + chr(10))
+        if self.n % self.every == 1 and frame_bgr is not None:
+            cv2.imwrite(str(self.dir / f"raw_{self.n:05d}.jpg"), frame_bgr)
+            self.file.flush()
+
+    def close(self) -> None:
+        if self.file is not None:
+            self.file.close()
+            self.file = None
 
 
 def show_right_line_guide(result, window: str, phase: str, command: DriveCommand) -> None:  # 두 가이드 공용
@@ -1984,6 +2051,8 @@ def main() -> None:
             parallel_phase_logger = ParkingPhaseLogger("parking_parallel")
             parallel_arc_logged = False
             parallel_rear_logged = False
+            # Record the first straight whenever a LiDAR recording was asked for.
+            front_guide_log = FrontGuideLog(LOG_DIR) if (lidar_record and parking_logic_guide) else None
             if parallel_only and not parallel_wanted:
                 print("--parallel-only: 평행주차를 실행할 수 없습니다 (PARALLEL_PARKING_ENABLED / LiDAR 확인).",
                       flush=True)
@@ -2073,6 +2142,9 @@ def main() -> None:
                         drive_started and guide_phase, trim=PARKING_LOGIC_SEARCH_STEER,
                         allow_slow=parking_logic_mission.in_initial_straight,
                     )
+                    if front_guide_log is not None and drive_started and guide_phase:
+                        front_guide_log.log(front_frame, rres, command,
+                                            parking_logic_mission.state.name, frame_count)
                     if display_enabled and RIGHT_GUIDE_DEBUG_DRAW:
                         show_right_line_guide(rres, "parking_logic guide",
                                               parking_logic_mission.state.name, command)
