@@ -12,6 +12,10 @@ class CameraConfig:
     width: int = 0
     height: int = 0
     fps: int = 0
+    # Pixel format requested AT OPEN (e.g. "MJPG").  Two USB cameras on one
+    # controller cannot both stream the default uncompressed YUY2 (the second
+    # open fails); asking for MJPG while opening lets both run at 30 fps.
+    fourcc: str = ""
 
 
 class CameraReader:
@@ -21,7 +25,17 @@ class CameraReader:
 
     def open(self) -> None:
         backend = self._backend_value(self.config.backend)
-        if backend is None:
+        fourcc = (self.config.fourcc or "").strip()
+        if fourcc and backend is not None:
+            # The format must be part of the open call: setting it afterwards
+            # keeps the already-negotiated YUY2 stream.
+            params = [
+                cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc),
+                cv2.CAP_PROP_FRAME_WIDTH, self.config.width or 640,
+                cv2.CAP_PROP_FRAME_HEIGHT, self.config.height or 480,
+            ]
+            capture = cv2.VideoCapture(self.config.index, backend, params)
+        elif backend is None:
             capture = cv2.VideoCapture(self.config.index)
         else:
             capture = cv2.VideoCapture(self.config.index, backend)
@@ -41,7 +55,8 @@ class CameraReader:
 
         self.capture = capture
         backend_name = capture.getBackendName() if hasattr(capture, "getBackendName") else "unknown"
-        print(f"Camera opened: index={self.config.index}, backend={backend_name}, opencv={cv2.__version__}")
+        print(f"Camera opened: index={self.config.index}, backend={backend_name}, "
+              f"format={fourcc or 'default'}, opencv={cv2.__version__}")
 
     def read(self):
         if self.capture is None:

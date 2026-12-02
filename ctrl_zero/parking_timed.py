@@ -66,6 +66,17 @@ class TimedParkingConfig:
     detect_hold_s: float = 0.2
     clear_hold_s: float = 0.2
     side_hold_s: float = 0.2
+    # SEARCH starts by driving blind for this long: LiDAR is ignored so a wall
+    # or person beside the start position is not mistaken for the first car.
+    search_ignore_s: float = 0.0
+    # Returns nearer than this are dropped before every sector check (sensor
+    # adapter / own-body hits when the LiDAR sits on the rear bumper).
+    min_valid_mm: float = 0.0
+    # STRAIGHT_BACK keeps reversing this long after both sides are first seen.
+    # A rear-mounted LiDAR sees both neighbours as soon as the REAR enters the
+    # bay, one car length earlier than the front-mounted geometry it was tuned on.
+    side_extra_back_s: float = 0.0
+    side_extra_back_speed: int = -70     # reverse PWM for that extra stretch
 
     # Steering commands (-100..100, positive = right; straight is the pot
     # calibration value, not necessarily 0).
@@ -127,6 +138,7 @@ class TimedParkingMission:
         self.search_stage = "no_car"  # -> first_car -> gap -> (trigger)
         self.search_tracker = _HoldTracker()
         self.side_tracker = _HoldTracker()
+        self._sides_seen_s: float | None = None
 
     @property
     def done(self) -> bool:
@@ -166,9 +178,16 @@ class TimedParkingMission:
         return handler(scan, now, elapsed)
 
     # --- sensing -----------------------------------------------------------
+    def _valid(self, scan: np.ndarray | None) -> np.ndarray | None:
+        if scan is None or self.config.min_valid_mm <= 0.0 or len(scan) == 0:
+            return scan
+        scan = np.asarray(scan)
+        return scan[scan[:, 1] >= self.config.min_valid_mm]
+
     def _sector_mean_mm(
         self, scan: np.ndarray | None, sector: tuple[float, float]
     ) -> float:
+        scan = self._valid(scan)
         value = average_distance_mm_in_ros_sector(
             scan, sector[0], sector[1], self.config.raw_angle_for_ros_zero_deg
         )
@@ -179,6 +198,7 @@ class TimedParkingMission:
     ) -> float:
         # Nearest return in the sector — "is *something* within range?" — more
         # robust than the mean, which a wide/partly-empty wedge dilutes.
+        scan = self._valid(scan)
         value = min_distance_mm_in_ros_sector(
             scan, sector[0], sector[1], self.config.raw_angle_for_ros_zero_deg
         )
@@ -191,6 +211,10 @@ class TimedParkingMission:
     # --- states ------------------------------------------------------------
     def _search(self, scan, now_s: float, elapsed: float) -> DriveCommand:
         cfg = self.config
+        if elapsed < cfg.search_ignore_s:
+            return DriveCommand(
+                cfg.straight_steer, cfg.forward_speed, "parking_sim_search_ignore"
+            )
         detected = (
             self._sector_mean_mm(scan, cfg.search_sector_ros_deg)
             <= cfg.search_detect_mm
@@ -235,17 +259,32 @@ class TimedParkingMission:
         cfg = self.config
         if elapsed >= cfg.arc_s:
             self.side_tracker = _HoldTracker()
+            self._sides_seen_s = None
             self._enter(TimedParkingState.STRAIGHT_BACK, now_s)
         return DriveCommand(cfg.arc_steer, cfg.reverse_speed, "parking_sim_arc_back")
 
     def _straight_back(self, scan, now_s: float, elapsed: float) -> DriveCommand:
         cfg = self.config
+        if self._sides_seen_s is not None:
+            # Both sides already seen: finish the fixed extra reverse (rear LiDAR).
+            if now_s - self._sides_seen_s >= cfg.side_extra_back_s:
+                self._enter(TimedParkingState.PARKED_PAUSE, now_s)
+                return DriveCommand(cfg.straight_steer, 0, "parking_sim_straight_back_stop")
+            return DriveCommand(
+                cfg.straight_steer, cfg.side_extra_back_speed, "parking_sim_straight_back_extra"
+            )
         left = self._sector_min_mm(scan, cfg.left_sector_ros_deg)
         right = self._sector_min_mm(scan, cfg.right_sector_ros_deg)
         self.side_tracker.update(
             left <= cfg.side_detect_mm and right <= cfg.side_detect_mm, now_s
         )
         if self.side_tracker.held_true(now_s, cfg.side_hold_s):
+            if cfg.side_extra_back_s > 0.0:
+                self._sides_seen_s = now_s
+                return DriveCommand(
+                    cfg.straight_steer, cfg.side_extra_back_speed,
+                    "parking_sim_straight_back_extra",
+                )
             # Stop on THIS frame (speed 0), not one frame later, so the reverse
             # ends the instant both sides are seen.
             self._enter(TimedParkingState.PARKED_PAUSE, now_s)
