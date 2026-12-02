@@ -119,7 +119,7 @@ PARKING_MAX_STEER_DEG = 18.08
 #   나가서(약 15 cm) 0.0 -> 회전 후 49 cm(회전 중 최소 35 cm), 0.2 -> 29 cm(14.5 cm),
 #   0.3 -> 19 cm(4.5 cm), 0.4 -> 선을 밟음.
 PARKING_LOGIC_EXIT_APPROACH_M = 0.2
-PARK_HOLD_SEC = 5.0          # 주차 완료 후 정지 시간(초): 속도 0, 조향 0 (sleep 없이 경과 시간 체크)
+PARK_HOLD_SEC = 5.5          # 주차 완료 후 정지 시간(초): 속도 0, 조향 0 (sleep 없이 경과 시간 체크)
 EXIT_RIGHT_STEER = 100       # 출차 1단계 조향(+100 = 우 최대)
 # 출차 1단계(우회전 전진) 거리 = 후진 곡선 거리. PARKING_LOGIC_ARC_BACK_M 하나만 튜닝하면 된다.
 EXIT_RIGHT_DIST = PARKING_LOGIC_ARC_BACK_M   # 출차 1단계 전진 거리(m)
@@ -227,7 +227,7 @@ PARALLEL_ALIGN_PAUSE_S = 0.7       # 펴기 전에 서서 바퀴를 반대로 �
 PARALLEL_BACK_STEER = PARKING_LOGIC_EXIT_STRAIGHT_STEER
 PARALLEL_BACK_SPEED = -80          # 직선 후진 PWM
 PARALLEL_ARC_SPEED = -150          # 좌 풀락 후진 PWM
-PARALLEL_HOLD_SEC = 5.0            # 주차 후 정차 시간(초)
+PARALLEL_HOLD_SEC = 5.5            # 주차 후 정차 시간(초)
 # 출차: 들어온 구간들을 거꾸로, 같은 조향·같은 PWM 크기(전진)·실제로 달린 시간만큼 되짚는다.
 # 안전 정지로 중간에 섰으면 거기까지만 되짚는다. 아래 PWM 은 그 뒤 마지막 직진에만 쓴다.
 PARALLEL_EXIT_SPEED = 150
