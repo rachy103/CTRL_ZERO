@@ -302,47 +302,28 @@ LIDAR_STOP_DISTANCE_MM = 450.0
 LIDAR_SLOW_DISTANCE_MM = 900.0
 LIDAR_MIN_SPEED_SCALE = 1.0
 
-# Timed obstacle mode: shift to the opposite lane for a fixed time, then hand
-# control straight back to normal lane following (no counter-steer pass phase).
+LIDAR_RAW_ANGLE_FOR_ROS_ZERO_DEG = 180.0   # 앞범퍼 장착 기준 (주차 시뮬 ParkingHard 용)
+
+# 장애물 회피 (카메라만). 2차선에서 출발, 차 3대는 1-2-1 또는 2-1-2 차선.
+#   첫 회피 전에만 '내 차선 차인지' 본다(1-2-1 의 첫 차는 지나침). 회피 후 다음 차는
+#   항상 지금 차선에 있으니 그때부터는 가운데 가까운 차면 회피.
+#   내 차선에 차가 있고 가까우면(bbox 아래 y / 화면 높이 >= FAR_Y_RATIO) TRIGGER_FRAMES
+#   연속 프레임 뒤 반대 차선으로 꺾고, 그 차선이 화면 가운데에 오면 회피 끝 ->
+#   LANE_LOCK 동안 그 차선을 따라간다. MAX_AVOIDS 번 회피한 뒤에는 더 회피하지 않는다.
 OBSTACLE_MISSION_ENABLED = True
-LIDAR_RAW_ANGLE_FOR_ROS_ZERO_DEG = 180.0
-
-OBSTACLE_DISTANCE_MM = 2000.0
-OBSTACLE_TRIGGER_FRAMES = 2
-# Choose the avoidance proximity source with USE_LIDAR:
-#   True  -> LiDAR front sector (OBSTACLE_LIDAR_* / OBSTACLE_DISTANCE_MM)
-#   False -> camera only, using the car bbox bottom edge (far_y).  Trigger once
-#            far_y / frame_height >= this ratio.  A closer car sits lower in the
-#            frame, so RAISE it to react only when nearer, LOWER it to react
-#            farther, 0.0 = any central car triggers.  Watch the [OBS] log's
-#            far_y= value to tune it to your camera geometry.
+OBSTACLE_TRIGGER_FRAMES = 3
 OBSTACLE_CAMERA_TRIGGER_FAR_Y_RATIO = 0.4
-
+OBSTACLE_MAX_AVOIDS = 3
 OBSTACLE_LANE2_SHIFT_STEER = -60
 OBSTACLE_LANE1_SHIFT_STEER = 60
-OBSTACLE_SHIFT_OUT_SECONDS = 3
-# Extra shift-out time per unit of steering at detection (seconds per steer unit).
-# duration = OBSTACLE_SHIFT_OUT_SECONDS + |steer_at_detection| * this. 0 disables.
-OBSTACLE_SHIFT_OUT_STEER_WEIGHT = 0.000
 OBSTACLE_RETRIGGER_COOLDOWN_SECONDS = 2
-# obstacle_automatic: True -> end the shift-out when the target lane's look-ahead
-# point is centred (S-curve safe), then lock lane following onto that lane.
-# False -> the original timed shift-out above.
-OBSTACLE_AUTOMATIC = True
 OBSTACLE_AUTO_LOOKAHEAD_RATIO = 0.30      # 0 = near point, 1 = far point
 OBSTACLE_AUTO_CENTER_TOLERANCE = 0.2     # |x_err| / frame_centre_x
 OBSTACLE_AUTO_SETTLE_FRAMES = 2
 OBSTACLE_AUTO_MIN_SHIFT_SECONDS = 0.30
 OBSTACLE_AUTO_MAX_SHIFT_SECONDS = 2.50
 OBSTACLE_AUTO_LANE_LOCK_SECONDS = 1.50
-# Single source of truth for the front LiDAR sector, in ROS angles (forward=0,
-# left=+, right=-).  Drives BOTH the obstacle-avoidance trigger AND the UI/log
-# nearest-range display, so the number on screen always matches the wedge the
-# trigger looks at.  ROS = LIDAR_RAW_ANGLE_FOR_ROS_ZERO_DEG - raw_angle.
-OBSTACLE_LIDAR_MIN_ROS_DEG = -20.0
-OBSTACLE_LIDAR_MAX_ROS_DEG = 20.0
-# Print the full per-frame obstacle diagnostic (phase, lane, every gate, trigger
-# reason, far_y value) to the console.  Set False to only log detect/clear.
+# Print the full per-frame obstacle diagnostic to the console (False = detect/clear only).
 OBSTACLE_LOG_EVERY_FRAME = False
 
 # --mode parking_sim / parking_logic 공통: LiDAR 장착 ---------------------------
@@ -350,7 +331,6 @@ OBSTACLE_LOG_EVERY_FRAME = False
 # 180도 반대로 장착). 그래서 주차에서는 원시각 0도를 차량 정면으로 본다:
 #   ROS 각도 = (PARKING_LIDAR_RAW_ANGLE_FOR_ROS_ZERO_DEG - raw) mod 360
 #   정면=0, 왼쪽=+90, 오른쪽=-90(=270), 뒤=180.
-# (주행 모드 장애물 감지용 LIDAR_RAW_ANGLE_FOR_ROS_ZERO_DEG 와는 별개 값.)
 # 앞범퍼로 다시 옮기면 180.0 으로 되돌리고 PARKING_LIDAR_BEHIND_FRONT_M = 0.0.
 PARKING_LIDAR_RAW_ANGLE_FOR_ROS_ZERO_DEG = 0.0
 # 앞범퍼 -> LiDAR 거리(m). 앞범퍼~뒷범퍼 = 0.95 m.
@@ -1436,6 +1416,27 @@ def read_console_key() -> int:
     return ord(key)
 
 
+def build_obstacle_mission() -> ContestObstacleMission:
+    return ContestObstacleMission(
+        ContestObstacleMissionConfig(
+            enabled=OBSTACLE_MISSION_ENABLED,
+            camera_trigger_far_y_ratio=OBSTACLE_CAMERA_TRIGGER_FAR_Y_RATIO,
+            trigger_frames=OBSTACLE_TRIGGER_FRAMES,
+            cruise_speed=MAX_SPEED,
+            lane2_shift_steer=OBSTACLE_LANE2_SHIFT_STEER,
+            lane1_shift_steer=OBSTACLE_LANE1_SHIFT_STEER,
+            retrigger_cooldown_s=OBSTACLE_RETRIGGER_COOLDOWN_SECONDS,
+            auto_lookahead_ratio=OBSTACLE_AUTO_LOOKAHEAD_RATIO,
+            auto_center_tolerance_norm=OBSTACLE_AUTO_CENTER_TOLERANCE,
+            auto_settle_frames=OBSTACLE_AUTO_SETTLE_FRAMES,
+            auto_min_shift_s=OBSTACLE_AUTO_MIN_SHIFT_SECONDS,
+            auto_max_shift_s=OBSTACLE_AUTO_MAX_SHIFT_SECONDS,
+            auto_lane_lock_s=OBSTACLE_AUTO_LANE_LOCK_SECONDS,
+            max_avoids=OBSTACLE_MAX_AVOIDS,
+        )
+    )
+
+
 def _format_obstacle_debug(status: dict) -> str:
     """One-line dump of every gate the obstacle trigger depends on."""
 
@@ -1445,28 +1446,17 @@ def _format_obstacle_debug(status: dict) -> str:
     def num(value, fmt: str) -> str:
         return "NA" if value is None else format(value, fmt)
 
-    sector = status.get("lidar_sector_ros", (None, None))
-    if status.get("use_lidar"):
-        proximity = (
-            f"lidar={num(status.get('lidar_mm'), '.0f')}mm near={flag(status.get('lidar_near'))} "
-            f"sect_ros=({sector[0]},{sector[1]}) thr={num(status.get('lidar_dist_thresh_mm'), '.0f')}"
-        )
-    else:
-        proximity = (
-            f"far_y={num(status.get('car_far_y_ratio'), '.3f')}"
-            f">={num(status.get('camera_trigger_far_y_ratio'), '.3f')}"
-        )
     return (
         f"phase={status.get('phase')} active={flag(status.get('active'))} "
-        f"mode={'lidar' if status.get('use_lidar') else 'cam'} "
+        f"avoids={status.get('avoid_count')}/{status.get('max_avoids')} "
         f"lane={status.get('current_lane')} "
         f"cam={flag(status.get('camera_car'))}(conf={num(status.get('car_conf'), '.2f')}) "
-        f"{proximity} "
+        f"far_y={num(status.get('car_far_y_ratio'), '.3f')}"
+        f">={num(status.get('camera_trigger_far_y_ratio'), '.3f')} "
         f"cnt={status.get('trigger_counter')}/{status.get('trigger_frames')} "
         f"present={flag(status.get('present'))} alert={flag(status.get('alert'))} "
         f"WHY={status.get('reason')} "
         f"src={status.get('source_lane')} shift_steer={status.get('shift_steer')} "
-        f"head={num(status.get('heading_deg'), '.1f')} off={num(status.get('offset_norm'), '.2f')} "
         f"raw={status.get('raw_lane_label', '')!r}"
     )
 
@@ -1720,8 +1710,6 @@ def main() -> None:
     )
     lidar_config = LidarConfig(
         port=LIDAR_PORT,
-        front_min_ros_deg=OBSTACLE_LIDAR_MIN_ROS_DEG,
-        front_max_ros_deg=OBSTACLE_LIDAR_MAX_ROS_DEG,
         raw_angle_for_ros_zero_deg=LIDAR_RAW_ANGLE_FOR_ROS_ZERO_DEG,
         stop_distance_mm=LIDAR_STOP_DISTANCE_MM,
         slow_distance_mm=LIDAR_SLOW_DISTANCE_MM,
@@ -1737,8 +1725,7 @@ def main() -> None:
     if lidar_record and not USE_LIDAR:
         print("WARNING: --lidar-record needs USE_LIDAR = True; nothing will be recorded.")
         lidar_record = False
-    lidar = ((RecordingLidarReader if lidar_record else LidarReader)(lidar_config)
-             if USE_LIDAR else None)
+    lidar = (RecordingLidarReader if lidar_record else LidarReader)(lidar_config) if USE_LIDAR else None
     lidar_recorder = LidarRunRecorder(RecorderConfig(
         root_dir=LOG_DIR,
         shape=ShapeConfig(
@@ -1767,31 +1754,7 @@ def main() -> None:
     )) if lidar_record else None
     last_obstacle = ObstacleDecision.clear() if USE_LIDAR else None
     last_lidar_scan = None
-    obstacle_mission = ContestObstacleMission(
-        ContestObstacleMissionConfig(
-            enabled=OBSTACLE_MISSION_ENABLED,
-            use_lidar=USE_LIDAR,
-            camera_trigger_far_y_ratio=OBSTACLE_CAMERA_TRIGGER_FAR_Y_RATIO,
-            raw_angle_for_ros_zero_deg=LIDAR_RAW_ANGLE_FOR_ROS_ZERO_DEG,
-            lidar_obstacle_distance_mm=OBSTACLE_DISTANCE_MM,
-            trigger_frames=OBSTACLE_TRIGGER_FRAMES,
-            cruise_speed=MAX_SPEED,
-            lane2_shift_steer=OBSTACLE_LANE2_SHIFT_STEER,
-            lane1_shift_steer=OBSTACLE_LANE1_SHIFT_STEER,
-            shift_out_duration_s=OBSTACLE_SHIFT_OUT_SECONDS,
-            shift_out_steer_weight=OBSTACLE_SHIFT_OUT_STEER_WEIGHT,
-            retrigger_cooldown_s=OBSTACLE_RETRIGGER_COOLDOWN_SECONDS,
-            lidar_min_ros_deg=OBSTACLE_LIDAR_MIN_ROS_DEG,
-            lidar_max_ros_deg=OBSTACLE_LIDAR_MAX_ROS_DEG,
-            automatic=OBSTACLE_AUTOMATIC,
-            auto_lookahead_ratio=OBSTACLE_AUTO_LOOKAHEAD_RATIO,
-            auto_center_tolerance_norm=OBSTACLE_AUTO_CENTER_TOLERANCE,
-            auto_settle_frames=OBSTACLE_AUTO_SETTLE_FRAMES,
-            auto_min_shift_s=OBSTACLE_AUTO_MIN_SHIFT_SECONDS,
-            auto_max_shift_s=OBSTACLE_AUTO_MAX_SHIFT_SECONDS,
-            auto_lane_lock_s=OBSTACLE_AUTO_LANE_LOCK_SECONDS,
-        )
-    )
+    obstacle_mission = build_obstacle_mission()
     parking_sim_mission = build_timed_parking_mission()
     # Exit straight ended by the front camera needs the front camera object.
     exit_camera_stop = bool(parking_logic and EXIT_STRAIGHT_CAMERA_STOP and camera is not None
@@ -2675,10 +2638,6 @@ def main() -> None:
                             current_lane=lane.lane_label or lane.lane_pair_label,
                             frame_width=lane.annotated.shape[1],
                             frame_height=lane.annotated.shape[0],
-                            lidar_scan=last_lidar_scan,
-                            heading_deg=lane.heading_deg,
-                            offset_norm=lane.offset_norm,
-                            lane_follow_steer=base_command.steer,
                             cruise_speed=controller.config.max_speed,
                             hold=safety.reason == "traffic_light_stop",
                             lane_references=lane.lane_references,

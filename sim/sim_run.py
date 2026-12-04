@@ -352,10 +352,6 @@ class AutoLaneControl:
         import main as real_main
         import mujoco
 
-        from ctrl_zero.obstacles import (
-            ContestObstacleMission,
-            ContestObstacleMissionConfig,
-        )
         from ctrl_zero.safety import build_safety_decision
         from ctrl_zero.traffic_light import TrafficLightLatch, traffic_light_object
 
@@ -369,42 +365,7 @@ class AutoLaneControl:
         self.width = int(get_value(config, "hardware.camera.width_px"))
         self.height = int(get_value(config, "hardware.camera.height_px"))
         self.fps = float(get_value(config, "hardware.camera.fps"))
-        self.obstacle_mission = ContestObstacleMission(
-            ContestObstacleMissionConfig(
-                enabled=real_main.OBSTACLE_MISSION_ENABLED,
-                use_lidar=real_main.USE_LIDAR,
-                camera_trigger_far_y_ratio=(
-                    real_main.OBSTACLE_CAMERA_TRIGGER_FAR_Y_RATIO
-                ),
-                raw_angle_for_ros_zero_deg=(
-                    real_main.LIDAR_RAW_ANGLE_FOR_ROS_ZERO_DEG
-                ),
-                lidar_obstacle_distance_mm=real_main.OBSTACLE_DISTANCE_MM,
-                trigger_frames=real_main.OBSTACLE_TRIGGER_FRAMES,
-                cruise_speed=real_main.MAX_SPEED,
-                lane2_shift_steer=real_main.OBSTACLE_LANE2_SHIFT_STEER,
-                lane1_shift_steer=real_main.OBSTACLE_LANE1_SHIFT_STEER,
-                shift_out_duration_s=real_main.OBSTACLE_SHIFT_OUT_SECONDS,
-                shift_out_steer_weight=(
-                    real_main.OBSTACLE_SHIFT_OUT_STEER_WEIGHT
-                ),
-                retrigger_cooldown_s=(
-                    real_main.OBSTACLE_RETRIGGER_COOLDOWN_SECONDS
-                ),
-                lidar_min_ros_deg=real_main.OBSTACLE_LIDAR_MIN_ROS_DEG,
-                lidar_max_ros_deg=real_main.OBSTACLE_LIDAR_MAX_ROS_DEG,
-            )
-        )
-        if (
-            real_main.OBSTACLE_MISSION_ENABLED
-            and self.obstacle_mission.config.use_lidar
-        ):
-            print(
-                "Automatic obstacle mission is using main.py's LiDAR gate. "
-                "The simulator has no LiDAR scan, so lidar_scan=None keeps the "
-                "mission safely waiting instead of estimating a distance.",
-                flush=True,
-            )
+        self.obstacle_mission = real_main.build_obstacle_mission()
 
         model_value = str(get_value(config, "auto.yolo_model"))
         model_path = readable_path(model_value)
@@ -462,10 +423,6 @@ class AutoLaneControl:
             current_lane=lane.lane_label or lane.lane_pair_label,
             frame_width=lane.annotated.shape[1],
             frame_height=lane.annotated.shape[0],
-            lidar_scan=None,
-            heading_deg=lane.heading_deg,
-            offset_norm=lane.offset_norm,
-            lane_follow_steer=base_command.steer,
             cruise_speed=self.controller.config.max_speed,
         )
         self.last_command = self.real_main.apply_obstacle_mission_override(
